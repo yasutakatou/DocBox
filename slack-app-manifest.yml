@@ -1,0 +1,44 @@
+# Slackアプリのマニフェスト
+# https://api.slack.com/apps →「Create New App」→「From an app manifest」で貼り付けます。
+# REPLACE_WITH_GAS_URL の3か所を、GASのWebアプリURL（https://script.google.com/macros/s/…/exec）に置き換えてください。
+display_information:
+  name: DocBot
+  description: ソース置き場とテンプレートからドキュメントを作るBot
+  background_color: "#1B2550"
+features:
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: DocBot
+    always_online: true
+  slash_commands:
+    - command: /docbot
+      url: REPLACE_WITH_GAS_URL
+      description: ドキュメントを作る・案件を設定する
+      usage_hint: "[依頼文]（空欄ならメニュー）"
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - chat:write.public
+      - commands
+      - files:write
+      - im:history
+      - im:write
+settings:
+  event_subscriptions:
+    request_url: REPLACE_WITH_GAS_URL
+    bot_events:
+      - app_home_opened
+      - app_mention
+      - message.im
+  interactivity:
+    is_enabled: true
+    request_url: REPLACE_WITH_GAS_URL
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
