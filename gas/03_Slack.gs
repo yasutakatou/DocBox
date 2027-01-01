@@ -40,6 +40,16 @@ const Slack = {
   openView(triggerId, view) { return this.api('views.open', { trigger_id: triggerId, view }); },
   publishHome(userId, view) { return this.api('views.publish', { user_id: userId, view }); },
 
+  /** Slackに上がったファイルを取得（files:read が必要） */
+  downloadFile(fileId) {
+    const info = this.api('files.info', { file: fileId }).file;
+    const url = info.url_private_download || info.url_private;
+    if (!url) throw new Error('ファイルを取得できませんでした: ' + (info.name || fileId));
+    const res = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + Props.must('SLACK_BOT_TOKEN') }, muteHttpExceptions: true });
+    if (res.getResponseCode() >= 400) throw new Error(`ファイルを取得できませんでした（HTTP ${res.getResponseCode()}）`);
+    return { name: info.name, size: info.size, blob: res.getBlob() };
+  },
+
   /** テキストをファイルとしてアップロード（files.upload v2 方式） */
   uploadText(channel, threadTs, filename, title, content, comment) {
     const blob = Utilities.newBlob('', 'text/markdown', filename).setDataFromString(content, 'UTF-8');

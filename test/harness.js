@@ -3,6 +3,21 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const crypto = require('crypto');
+const zlib = require('zlib');
+
+/* ── Blob（GASのBlobの模擬） ── */
+const signed = buf => Array.from(buf).map(b => (b > 127 ? b - 256 : b));
+const toBuf = d => (Buffer.isBuffer(d) ? d : Array.isArray(d) ? Buffer.from(d.map(b => b & 255)) : Buffer.from(String(d === undefined ? '' : d), 'utf8'));
+function decode(buf, cs) { return /shift_jis/i.test(cs || '') ? new TextDecoder('shift_jis').decode(buf) : buf.toString('utf8'); }
+function mkBlob(data, mime, name) {
+  const b = { _buf: toBuf(data), _mime: mime || 'application/octet-stream', _name: name || null };
+  b.getBytes = () => signed(b._buf);
+  b.getDataAsString = cs => decode(b._buf, cs);
+  b.setDataFromString = (str) => { b._buf = Buffer.from(str, 'utf8'); return b; };
+  b.getName = () => b._name; b.setName = n => { b._name = n; return b; };
+  b.getContentType = () => b._mime; b.setContentType = m => { b._mime = m; return b; };
+  return b;
+}
 
 function makeEnv(gasDir) {
   const props = { script: {}, user: {} };
@@ -25,7 +40,13 @@ function makeEnv(gasDir) {
     return {
       getId: () => id, getName: () => it.name, setName: n => { it.name = n; },
       createFolder: name => { const nid = newId(); drive.items[nid] = { kind: 'folder', name, parent: id }; return folderObj(nid); },
-      createFile: (name, content, mime) => { const nid = newId(); drive.items[nid] = { kind: 'file', name, parent: id, content: String(content), mime: mime || 'text/plain', updated: clock, desc: '' }; return fileObj(nid); },
+      createFile: (name, content, mime) => {
+        const nid = newId();
+        if (name && typeof name === 'object') { const bl = name; drive.items[nid] = { kind: 'file', name: bl.getName() || 'blob', parent: id, data: bl._buf, mime: bl.getContentType(), updated: clock, desc: '' }; }
+        else drive.items[nid] = { kind: 'file', name, parent: id, data: Buffer.from(String(content), 'utf8'), mime: mime || 'text/plain', updated: clock, desc: '' };
+        return fileObj(nid);
+      },
+      setTrashed: t => { it.trashed = t; }, getUrl: () => 'https://drive.google.com/drive/folders/' + id,
       getFoldersByName: n => iter(children().filter(x => x.kind === 'folder' && x.name === n).map(x => folderObj(idOf(x)))),
       getFilesByName: n => iter(children().filter(x => x.kind === 'file' && x.name === n).map(x => fileObj(idOf(x)))),
       getFiles: () => iter(children().filter(x => x.kind === 'file').map(x => fileObj(idOf(x)))),
@@ -33,13 +54,16 @@ function makeEnv(gasDir) {
     };
   }
   const idOf = x => Object.keys(drive.items).find(k => drive.items[k] === x);
+  const textOf = it => it.data.toString('utf8');
   function fileObj(id) {
     const it = drive.items[id];
     if (!it || it.kind !== 'file') throw new Error('No file ' + id);
     return {
-      getId: () => id, getName: () => it.name, getMimeType: () => it.mime, getSize: () => Buffer.byteLength(it.content),
+      getId: () => id, getName: () => it.name, getMimeType: () => it.mime, getSize: () => it.data.length,
       getUrl: () => 'https://drive.google.com/file/d/' + id, getLastUpdated: () => new Date(it.updated),
-      getBlob: () => ({ getDataAsString: () => it.content }), setContent: c => { it.content = String(c); it.updated = clock; },
+      getBlob: () => mkBlob(it.data, it.mime, it.name), setContent: c => { it.data = Buffer.from(String(c), 'utf8'); it.updated = clock; },
+      makeCopy: (name, folder) => { const nid = newId(); drive.items[nid] = Object.assign({}, it, { name, parent: folder.getId(), updated: clock }); return fileObj(nid); },
+      moveTo: folder => { it.parent = folder.getId(); },
       setDescription: d => { it.desc = d; }, getDescription: () => it.desc, setTrashed: t => { it.trashed = t; },
     };
   }
@@ -49,10 +73,40 @@ function makeEnv(gasDir) {
     createFolder: name => folderObj(rootId).createFolder(name),
     searchFiles: q => {
       const term = (q.match(/fullText contains '(.*)' and/) || [])[1].replace(/\\'/g, "'");
-      const arr = Object.keys(drive.items).filter(k => drive.items[k].kind === 'file' && !drive.items[k].trashed && drive.items[k].content.toLowerCase().includes(term.toLowerCase())).map(fileObj);
+      const arr = Object.keys(drive.items).filter(k => drive.items[k].kind === 'file' && !drive.items[k].trashed && textOf(drive.items[k]).toLowerCase().includes(term.toLowerCase())).map(fileObj);
       let i = 0; return { hasNext: () => i < arr.length, next: () => arr[i++] };
     },
   };
+
+  /* ── スプレッドシート（メモリ上） ── */
+  function mkSheet(name) {
+    const sh = { name, data: [] };
+    const empty = v => v === '' || v === null || v === undefined;
+    sh.getName = () => sh.name; sh.setName = n => { sh.name = n; return sh; };
+    sh.getLastRow = () => { let n = sh.data.length; while (n > 0 && (sh.data[n - 1] || []).every(empty)) n--; return n; };
+    sh.getRange = (r, c, nr, nc) => {
+      nr = nr || 1; nc = nc || 1;
+      const rg = {
+        getValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => { const row = sh.data[r - 1 + i] || []; const v = row[c - 1 + j]; return v === undefined ? '' : v; })),
+        setValues: vals => { vals.forEach((row, i) => { const R = r - 1 + i; sh.data[R] = sh.data[R] || []; row.forEach((v, j) => { sh.data[R][c - 1 + j] = v; }); }); return rg; },
+        setValue: v => rg.setValues([[v]]),
+      };
+      ['setFontWeight', 'setBackground', 'setNote', 'setDataValidation', 'insertCheckboxes'].forEach(m => { rg[m] = () => rg; });
+      return rg;
+    };
+    sh.appendRow = row => { sh.data[sh.getLastRow()] = row.slice(); return sh; };
+    sh.deleteRow = r => { sh.data.splice(r - 1, 1); return sh; };
+    sh.setFrozenRows = () => sh; sh.setColumnWidth = () => sh;
+    return sh;
+  }
+  function mkBook(id, name) {
+    const ss = { _sheets: [mkSheet('シート1')], editors: [] };
+    ss.getId = () => id; ss.getName = () => name; ss.getUrl = () => 'https://docs.google.com/spreadsheets/d/' + id;
+    ss.getSheets = () => ss._sheets; ss.getSheetByName = n => ss._sheets.find(x => x.name === n) || null;
+    ss.insertSheet = n => { const sh = mkSheet(n); ss._sheets.push(sh); return sh; };
+    ss.addEditor = e => { ss.editors.push(e); return ss; };
+    return ss;
+  }
 
   /* ── Slack・Gemini・HTTP の記録 ── */
   const slackCalls = [];
@@ -75,8 +129,9 @@ function makeEnv(gasDir) {
       formatDate: (d, tz, p) => { const x = new Date(d.getTime() + 9 * 3600e3).toISOString(); return p.replace('yyyy', x.slice(0, 4)).replace('MM', x.slice(5, 7)).replace('dd', x.slice(8, 10)).replace('HH', x.slice(11, 13)).replace('mm', x.slice(14, 16)).replace('ss', x.slice(17, 19)); },
       DigestAlgorithm: { MD5: 'md5', SHA_256: 'sha256' }, Charset: { UTF_8: 'utf8' },
       computeDigest: (alg, s) => Array.from(crypto.createHash(alg).update(String(s), 'utf8').digest()).map(b => (b > 127 ? b - 256 : b)),
-      sleep: () => {}, base64Encode: s => Buffer.from(s).toString('base64'),
-      newBlob: () => { let data = ''; const b = { setDataFromString: s => { data = s; return b; }, getBytes: () => Array.from(Buffer.from(data)) }; return b; },
+      sleep: () => {}, base64Encode: s => toBuf(s).toString('base64'),
+      newBlob: (data, mime, name) => mkBlob(data, mime, name),
+      ungzip: blob => mkBlob(zlib.gunzipSync(blob._buf)),
     },
     ContentService: { MimeType: { TEXT: 'text', JSON: 'json' }, createTextOutput: s => ({ body: s, setMimeType(m) { this.mime = m; return this; } }) },
     UrlFetchApp: {
@@ -84,8 +139,21 @@ function makeEnv(gasDir) {
       fetchAll: reqs => reqs.map(r => ctx.__fetch(r.url, r)),
     },
     XmlService: {}, DriveApp,
+    SpreadsheetApp: {
+      create: name => {
+        const f = folderObj(rootId).createFile(name, '', 'application/vnd.google-apps.spreadsheet');
+        const ss = mkBook(f.getId(), name);
+        ctx.__sheets[f.getId()] = ss;
+        if (name === 'DocBot_監査ログ') ctx.__auditRows = ss._sheets[0].data;
+        return ss;
+      },
+      openById: id => { const ss = ctx.__sheets[id]; if (!ss || ctx.__brokenSheets.includes(id)) throw new Error('Spreadsheet not found: ' + id); return ss; },
+      newDataValidation: () => { const v = { requireValueInList: () => v, setAllowInvalid: () => v, build: () => ({}) }; return v; },
+    },
+    __brokenSheets: [],
+    __sheets: {}, __auditRows: [],
   };
-  ctx.__fetch = (url) => ({ getResponseCode: () => 200, getContentText: () => '{}', getAllHeaders: () => ({}) });
+  ctx.__fetch = (url) => ({ getResponseCode: () => 200, getContentText: () => '{}', getAllHeaders: () => ({}), getBlob: () => mkBlob('') });
   vm.createContext(ctx);
   const files = fs.readdirSync(gasDir).filter(f => f.endsWith('.gs')).sort();
   const src = files.map(f => fs.readFileSync(path.join(gasDir, f), 'utf8')).join('\n;\n');
@@ -98,6 +166,9 @@ function makeEnv(gasDir) {
     slackCalls.push({ method, params: method === 'response_url' ? JSON.parse(JSON.stringify(params)) : flat });
     if (method === 'chat.postMessage') return { ok: true, ts: String(++tsSeq), channel: params.channel };
     if (method === 'files.getUploadURLExternal') return { ok: true, upload_url: 'https://files.slack.com/up', file_id: 'F1' };
+    if (method === 'auth.test') return { ok: true, user_id: 'UBOT', team: 'T', user: 'docbot' };
+    if (method === 'views.open') return { ok: true, view: { id: 'V' + (++tsSeq) } };
+    if (ctx.__slackHook) { const r = ctx.__slackHook(method, params); if (r) return r; }
     return { ok: true };
   };
   vm.runInContext(`Slack.api = (m, p) => __slack(m, p); Slack.respond = (u, b) => __slack('response_url', b);`, ctx);
@@ -107,6 +178,7 @@ function makeEnv(gasDir) {
     run: code => vm.runInContext(code, ctx),
     folder: (name, parentId) => folderObj(parentId || rootId).createFolder(name),
     file: (folderId, name, content) => folderObj(folderId).createFile(name, content, name.endsWith('.md') ? 'text/markdown' : 'text/plain'),
+    mkBlob, textOf,
     findPath: (folderId, p) => {
       let cur = folderId;
       for (const seg of p.split('/')) {
@@ -114,7 +186,8 @@ function makeEnv(gasDir) {
         if (!k) return null;
         cur = k;
       }
-      return drive.items[cur];
+      const it = drive.items[cur];
+      return Object.assign({ get content() { return it.data ? it.data.toString('utf8') : undefined; } }, it);
     },
     runWorker: () => { let n = 0; while (triggers.some(t => t.getHandlerFunction() === 'runWorker') && n++ < 20) vm.runInContext('runWorker()', ctx); },
   };
@@ -151,4 +224,4 @@ function checkBlocks(blocks, surface) {
   return errs;
 }
 
-module.exports = { makeEnv, checkBlocks };
+module.exports = { makeEnv, checkBlocks, mkBlob };

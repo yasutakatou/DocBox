@@ -47,6 +47,13 @@ function setup() {
   ScriptApp.newTrigger('watchdog').timeBased().everyMinutes(5).create();
   getRootFolder_();
 
+  // アクセス制限の表（無ければ作り、管理者に編集権限を付ける）
+  try {
+    const ss = AclStore.book_();
+    const shared = AclStore.shareWithAdmins_(ss);
+    console.log('アクセス制限の表:', ss.getUrl(), shared.length ? `（編集権限：${shared.join(', ')}）` : '（ADMIN_USER_IDS が未設定か、メールアドレスを取得できないため共有していません。表の「共有」から管理者を追加してください）');
+  } catch (e) { console.warn('アクセス制限の表を用意できませんでした:', e.message); }
+
   console.log('GitHubの既定トークン:', Props.get('GITHUB_TOKEN') ? 'あり' : 'なし（Slackの登録画面で置き場ごとに入力。Google Driveは不要）');
   console.log('WebアプリURL:', ScriptApp.getService().getUrl());
 }

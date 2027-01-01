@@ -26,6 +26,7 @@
  *
  *  「## 章構成」が無いテンプレートは、「## 」見出しをそのまま章として扱う。
  *  テンプレート置き場の直下に `_rules.md` を置くと、全テンプレート共通の書き方として使う。
+ *  テンプレート置き場の直下に `_folders.md` を置くと、ZIPの振り分け先のフォルダ構成として使う（13_Zip.gs）。
  *  `_` や `.` で始まるファイル・フォルダ、README.md は一覧に出さない。
  */
 
@@ -85,8 +86,11 @@ const Templates = {
     const md = files.filter(f => /\.(md|markdown)$/i.test(f.path));
     const hidden = p => p.split('/').some(seg => /^[_.]/.test(seg)) || /^readme\.md$/i.test(basename_(p));
     const rulesFile = md.filter(f => /^_(rules|共通ルール|書き方)\.md$/i.test(f.path))[0] || null;
+    const foldersFile = md.filter(f => /^_folders\.md$/i.test(f.path))[0] || null; // ZIPの振り分け先のフォルダ構成
     const tpls = md.filter(f => !hidden(f.path)).slice(0, APP.MAX_TEMPLATES);
-    const contents = ad.readEntries(tpls.concat(rulesFile ? [rulesFile] : []));
+    const extras = (rulesFile ? [rulesFile] : []).concat(foldersFile ? [foldersFile] : []);
+    const contents = ad.readEntries(tpls.concat(extras));
+    const extraText = f => (f ? String(contents[tpls.length + extras.indexOf(f)] || '') : '');
     const items = tpls.map((f, i) => {
       const t = this.parse(contents[i] || '');
       const name = t.name || stripExt_(basename_(f.path));
@@ -99,7 +103,7 @@ const Templates = {
     }).sort((a, b) => a.label.localeCompare(b.label, 'ja'));
     return {
       items, folders: ad.listFolders(APP.FOLDER_DEPTH).filter(p => !hidden(p)).slice(0, APP.MAX_FOLDERS_PER_LOC),
-      paths: md.map(f => f.path), rules: rulesFile ? String(contents[contents.length - 1] || '').slice(0, 6000) : '',
+      paths: md.map(f => f.path), rules: extraText(rulesFile).slice(0, 6000), folderTree: extraText(foldersFile).slice(0, 8000),
     };
   },
 
@@ -238,6 +242,10 @@ function bigrams_(s) { const out = []; for (let i = 0; i < s.length - 1; i++) ou
 
 /* ───────── サンプル ───────── */
 const SAMPLE_TEMPLATES = [
+  {
+    path: '_folders.md',
+    content: '# ZIPの振り分け先のフォルダ構成\n\nDocBotはZIPを受け取ると、Geminiが下のフォルダ構成のどこに置くかを判定します。フォルダ名の後ろの「# 説明」も判定に使います。\n\n```\n' + DEFAULT_FOLDER_TREE + '\n```\n\n## 振り分けのルール\n\n<!-- この見出しの下に書いた文章は、そのままGeminiに伝わります。例：\n- 見積書・契約書は 01_docs/requirements に置く\n- 画面キャプチャは 03_tests/results に置く\n-->\n',
+  },
   {
     path: '_rules.md',
     content: `# 共通ルール（この案件のすべての文書に適用）

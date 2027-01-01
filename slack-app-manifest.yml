@@ -23,12 +23,18 @@ oauth_config:
   scopes:
     bot:
       - app_mentions:read
+      - channels:read
       - chat:write
       - chat:write.public
       - commands
+      - files:read
       - files:write
+      - groups:read
       - im:history
       - im:write
+      - usergroups:read
+      - users:read
+      - users:read.email
 settings:
   event_subscriptions:
     request_url: REPLACE_WITH_GAS_URL

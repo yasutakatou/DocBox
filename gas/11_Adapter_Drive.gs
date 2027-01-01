@@ -74,16 +74,19 @@ class DriveAdapter {
       .filter(f => (!root || f.path.indexOf(root + '/') === 0) && f.path.split('/').length - rootDepth <= maxDepth);
   }
 
-  /** パス → フォルダ。create=true なら途中のフォルダを作る */
+  /** パス → フォルダ。create=true なら途中のフォルダを作る（1回の実行の中ではキャッシュ） */
   folderAt_(dir, create) {
+    this.folderMemo = this.folderMemo || {};
+    const key = trimSlashes_(dir);
+    if (this.folderMemo[key]) return this.folderMemo[key];
     let cur = this.root_();
-    for (const seg of trimSlashes_(dir).split('/').filter(Boolean)) {
+    for (const seg of key.split('/').filter(Boolean)) {
       const it = cur.getFoldersByName(seg);
       if (it.hasNext()) { cur = it.next(); continue; }
       if (!create) return null;
       cur = cur.createFolder(seg);
     }
-    return cur;
+    return (this.folderMemo[key] = cur);
   }
 
   fileAt_(path) {
@@ -91,6 +94,14 @@ class DriveAdapter {
     if (!folder) return null;
     const it = folder.getFilesByName(basename_(path));
     return it.hasNext() ? it.next() : null;
+  }
+
+  folderUrl(path) { const f = this.folderAt_(path, false); return f ? f.getUrl() : ''; }
+
+  existingPaths(paths) {
+    const out = {};
+    paths.forEach(p => { if (this.fileAt_(p)) out[p] = true; });
+    return out;
   }
 
   webUrl(path) { const f = this.fileAt_(path); return f ? f.getUrl() : ''; }
@@ -116,16 +127,35 @@ class DriveAdapter {
     return files.map(f => { try { return this.read_(f.id, f.mime); } catch (e) { console.warn('drive read', f.path, e.message); return null; } });
   }
 
-  writeFiles(files) {
-    return files.map(f => {
+  /**
+   * files: [{path, content}]（テキスト）か [{path, blob}] / [{path, copyFrom: DriveファイルID}]
+   * 同じ名前のファイルがあれば、テキストは中身を上書き、それ以外は古い方をゴミ箱へ移して置き換える。
+   * opts.state / opts.deadline を渡すと、時間切れのとき null を返し、次回は続きから進める
+   */
+  writeFiles(files, message, opts) {
+    opts = opts || {};
+    const state = opts.state || {};
+    state.done = state.done || {};
+    const out = [];
+    for (const f of files) {
+      if (state.done[f.path]) { out.push({ path: f.path, url: state.done[f.path] }); continue; }
+      if (opts.deadline && Date.now() > opts.deadline) return null;
       const folder = this.folderAt_(dirname_(f.path), true);
       const name = basename_(f.path);
       const it = folder.getFilesByName(name);
+      const old = it.hasNext() ? it.next() : null;
       let file;
-      if (it.hasNext()) { file = it.next(); file.setContent(f.content); } else { file = folder.createFile(name, f.content, 'text/markdown'); }
-      this.walked = null;
-      return { path: f.path, url: file.getUrl() };
-    });
+      if (f.content !== undefined) {
+        if (old) { old.setContent(f.content); file = old; } else { file = folder.createFile(name, f.content, 'text/markdown'); }
+      } else {
+        if (old) old.setTrashed(true);
+        file = f.copyFrom ? DriveApp.getFileById(f.copyFrom).makeCopy(name, folder) : folder.createFile(f.blob.setName(name));
+      }
+      state.done[f.path] = file.getUrl();
+      out.push({ path: f.path, url: file.getUrl() });
+    }
+    this.walked = null;
+    return out;
   }
 
   /** within: 検索するフォルダ（相対パス）。空なら全体 */
@@ -133,7 +163,8 @@ class DriveAdapter {
     opts = opts || {};
     const kws = normKeywords_(keywords);
     const within = opts.within || [];
-    const inScope = p => !within.length || within.some(w => p.indexOf(w + '/') === 0);
+    const allow = opts.allow || (() => true); // アクセス制限（(相対パス) => 真偽）
+    const inScope = p => (!within.length || within.some(w => p.indexOf(w + '/') === 0)) && allow(p);
     const files = this.walk_(4).files.filter(f =>
       inScope(f.path) && (f.mime === GDOC_MIME || (isTextPath_(f.path) && f.size < 300000)) && !/^\./.test(basename_(f.path)));
     if (!files.length) return [];

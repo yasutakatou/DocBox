@@ -199,8 +199,8 @@ const Library = {
     f.setDescription(JSON.stringify({ title: entry.title, url: entry.url || '', l: entry.l, path: entry.path, where: entry.where || '' }).slice(0, 1500));
     return f.getId();
   },
-  /** scope: 検索範囲（空なら全体）。置き場ごと消された控えは対象外 */
-  search(project, kws, limit, scope) {
+  /** scope: 検索範囲（空なら全体）、allow: アクセス制限の判定 (lid, path) => 真偽。置き場ごと消された控えは対象外 */
+  search(project, kws, limit, scope, allow) {
     if (!project.drive || !project.drive.libraryId) return [];
     const liveLocs = (project.sources || []).map(l => l.id);
     const it = DriveApp.getFolderById(project.drive.libraryId).getFiles();
@@ -210,6 +210,7 @@ const Library = {
       let meta = {};
       try { meta = JSON.parse(f.getDescription() || '{}'); } catch (e) { /* noop */ }
       if (liveLocs.indexOf(meta.l) < 0 || !inScope_(scope, meta.l, meta.path || '')) continue;
+      if (allow && !allow(meta.l, meta.path || '')) continue;
       files.push({ f, meta });
     }
     const picked = files
@@ -217,6 +218,7 @@ const Library = {
       .sort((a, b) => (b.s - a.s) || (b.t - a.t))
       .slice(0, 20);
     const docs = picked.map(x => ({
+      lid: x.meta.l, rel: x.meta.path || '',
       path: (x.meta.where || 'DocBot生成物') + ' › ' + (x.meta.path || x.f.getName()),
       url: x.meta.url || x.f.getUrl(), text: x.f.getBlob().getDataAsString('UTF-8'),
     }));

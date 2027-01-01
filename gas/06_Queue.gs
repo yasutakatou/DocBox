@@ -65,6 +65,7 @@ function ensureWorker_() {
 function watchdog() {
   if (Queue.size() > 0 && !CacheService.getScriptCache().get('WORKER_RUNNING')) ensureWorker_();
   const start = Date.now();
+  try { AclStore.maintain(); } catch (e) { console.warn('acl maintain', e.message); } // アクセス制限の表を読み直す
   Registry.list().forEach(p => {
     if (Date.now() - start > 3 * 60 * 1000) return;
     if (ProjectIndex.isFresh(p)) return;

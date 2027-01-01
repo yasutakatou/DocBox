@@ -7,8 +7,8 @@ const { ctx, run, slackCalls } = env;
 let failures = 0;
 const step = (name, fn) => { try { fn(); console.log('✓', name); } catch (e) { failures++; console.log('✗', name, '\n   ', e.stack.split('\n').slice(0, 3).join('\n    ')); } };
 
-env.props.script.SLACK_BOT_TOKEN = 'xoxb-1';
-env.props.script.SLACK_VERIFICATION_TOKEN = 'vt';
+env.props.script.SLACK_BOT_TOKEN = 'dummy-slack-bot-token';
+env.props.script.SLACK_VERIFICATION_TOKEN = 'dummy-verification-token';
 env.props.script.GEMINI_API_KEY = 'k';
 
 // Gemini の代わり
@@ -34,7 +34,7 @@ ctx.__llm = (req) => {
 run('LLM.call = req => __llm(req);');
 
 const post = (body) => run(`doPost(${JSON.stringify({ postData: { contents: JSON.stringify(body) }, parameter: {} })})`);
-const interact = (payload) => run(`doPost(${JSON.stringify({ parameter: { payload: JSON.stringify(Object.assign({ token: 'vt', team: { id: 'T1' }, user: { id: 'U1' } }, payload)) } })})`);
+const interact = (payload) => run(`doPost(${JSON.stringify({ parameter: { payload: JSON.stringify(Object.assign({ token: 'dummy-verification-token', team: { id: 'T1' }, user: { id: 'U1' } }, payload)) } })})`);
 const lastCall = (method, pred) => slackCalls.filter(c => c.method === method && (!pred || pred(c))).slice(-1)[0];
 const blocksOf = c => JSON.parse(c.params.blocks || c.params.view || 'null');
 const viewOf = c => JSON.parse(c.params.view);
@@ -104,7 +104,7 @@ step('サンプルテンプレートの書き込み', () => {
 let job1, selBlocks;
 step('依頼 → テンプレート選択画面（候補と検索フォルダ）を即座に返す', () => {
   const before = slackCalls.length;
-  post({ type: 'event_callback', token: 'vt', team_id: 'T1', event_id: 'E1', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '111.1', text: '<@UBOT> 要件定義書の非機能要件を作って' } });
+  post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'E1', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '111.1', text: '<@UBOT> 要件定義書の非機能要件を作って' } });
   const c = slackCalls.slice(before).find(x => x.method === 'chat.postMessage');
   assert.strictEqual(c.params.thread_ts, '111.1');
   selBlocks = blocksOf(c);
@@ -168,7 +168,7 @@ step('保存先モーダル：既存フォルダを選び、新しいフォル�
 
 step('配置した生成物が次回の検索対象になり、新しいフォルダも選択肢に出る', () => {
   const before = slackCalls.length;
-  post({ type: 'event_callback', token: 'vt', team_id: 'T1', event_id: 'E2', event: { type: 'message', channel_type: 'im', user: 'U1', channel: 'D1', ts: '222.2', text: '非機能要件定義書を作って' } });
+  post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'E2', event: { type: 'message', channel_type: 'im', user: 'U1', channel: 'D1', ts: '222.2', text: '非機能要件定義書を作って' } });
   const c = slackCalls.slice(before).find(x => x.method === 'chat.postMessage' || x.method === 'chat.update');
   // キャッシュは配置で無効化されるため、ワーカーが選択画面を出す
   env.runWorker();
@@ -183,7 +183,7 @@ step('配置した生成物が次回の検索対象になり、新しいフォ�
 let job2;
 step('テンプレートにない文書 → Web事例から特徴を抜き出したテンプレート案を提案', () => {
   const before = slackCalls.length;
-  post({ type: 'event_callback', token: 'vt', team_id: 'T1', event_id: 'E3', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '333.3', text: '<@UBOT> API設計書を作って' } });
+  post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'E3', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '333.3', text: '<@UBOT> API設計書を作って' } });
   env.runWorker();
   const sel = slackCalls.slice(before).filter(x => /tpl_web/.test(x.params.blocks || '')).slice(-1)[0];
   const blocks = blocksOf(sel);
@@ -219,7 +219,7 @@ step('テンプレートの保存先：フォルダを選び、新しいフォ�
   const parsed = JSON.parse(run(`JSON.stringify(Templates.parse(${JSON.stringify(saved.content)}))`));
   assert.strictEqual(parsed.name, 'API設計書');
   assert.deepStrictEqual(parsed.chapters.map(c => c.title), ['1. 概要', '2. エンドポイント一覧', '3. エラー']);
-  assert.ok(/created: 2026-12-20 Webの公開事例から作成/.test(saved.content));
+  assert.ok(/created: \d{4}-\d{2}-\d{2} Webの公開事例から作成/.test(saved.content));
   assert.ok(/example.com\/oas/.test(saved.content));
   const j = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job2}'))`));
   assert.strictEqual(j.step, 'await_approval', j.lastError);
@@ -236,7 +236,7 @@ step('次回は追加したテンプレートが候補に出る', () => {
 step('複数案件：どの案件か確認 → 選ぶと同じメッセージが選択画面になる', () => {
   run(`Registry.create({name:'別案件', sources:[], templateStore:null, channels:['C9']})`);
   const before = slackCalls.length;
-  post({ type: 'event_callback', token: 'vt', team_id: 'T1', event_id: 'E4', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '444.4', text: '<@UBOT> 設計書を作って' } });
+  post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'E4', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '444.4', text: '<@UBOT> 設計書を作って' } });
   const pick = slackCalls.slice(before).find(x => x.method === 'chat.postMessage');
   const blocks = blocksOf(pick);
   assert.deepStrictEqual(checkBlocks(blocks, 'message'), []);
@@ -251,7 +251,7 @@ step('複数案件：どの案件か確認 → 選ぶと同じメッセージが
 });
 
 step('スラッシュコマンド：空ならメニュー（一時メッセージ）', () => {
-  const r = run(`doPost(${JSON.stringify({ parameter: { command: '/docbot', text: '', token: 'vt', team_id: 'T1', user_id: 'U1', channel_id: 'C1' } })})`);
+  const r = run(`doPost(${JSON.stringify({ parameter: { command: '/docbot', text: '', token: 'dummy-verification-token', team_id: 'T1', user_id: 'U1', channel_id: 'C1' } })})`);
   const body = JSON.parse(r.body);
   assert.strictEqual(body.response_type, 'ephemeral');
   assert.deepStrictEqual(checkBlocks(body.blocks, 'message'), []);

@@ -104,7 +104,8 @@ class GitHubAdapter {
     opts = opts || {};
     const kws = normKeywords_(keywords);
     const within = opts.within || [];
-    const inScope = p => !within.length || within.some(w => p === w || p.indexOf(w + '/') === 0);
+    const allow = opts.allow || (() => true); // アクセス制限（(相対パス) => 真偽）
+    const inScope = p => (!within.length || within.some(w => p === w || p.indexOf(w + '/') === 0)) && allow(p);
     const files = this.tree_()
       .filter(t => t.type === 'blob')
       .map(t => ({ path: this.rel_(t.path), size: t.size }))
@@ -133,21 +134,62 @@ class GitHubAdapter {
     return rankDocs_(paths.map((p, i) => ({ path: p, url: this.webUrl(p), text: texts[i] })), kws, opts.limit);
   }
 
-  /** Git Data API で複数ファイルを1コミットにまとめる（途中のフォルダは自動でできる） */
-  writeFiles(files, message) {
+  webTreeUrl_(p) { return `https://github.com/${this.owner}/${this.repo}/tree/${encodeURIComponent(this.branch_())}/${this.encPath_(this.full_(p))}`; }
+  folderUrl(p) { return this.webTreeUrl_(p).replace(/\/$/, ''); }
+
+  /** 既にあるパス { path: true } */
+  existingPaths(paths) {
+    const have = {};
+    this.tree_().filter(t => t.type === 'blob').forEach(t => { have[this.rel_(t.path)] = true; });
+    const out = {};
+    paths.forEach(p => { if (have[p]) out[p] = true; });
+    return out;
+  }
+
+  /**
+   * 複数ファイルを1コミットにまとめて書き込む（途中のフォルダは自動でできる）
+   * files: [{path, content}]（テキスト）か [{path, blob}] / [{path, copyFrom: DriveファイルID}]（画像・Officeなども可）
+   * opts.state / opts.deadline を渡すと、時間切れのとき null を返し、作成済みのデータを state に残して次回続きから進める
+   */
+  writeFiles(files, message, opts) {
+    opts = opts || {};
+    const state = opts.state || {};
+    state.shas = state.shas || {};
+    if (!files.length) return [];
     const branch = this.branch_();
     const refRes = this.api_(`${this.repoPath_()}/git/ref/heads/${encodeURIComponent(branch)}`, { allowError: true });
     if (refRes.code === 404 || refRes.code === 409) {
-      // 空リポジトリ：最初の1ファイルを Contents API で作って初回コミットを作る
+      // 空のリポジトリ：最初の1ファイルを Contents API で書いて初回コミットを作る
       const first = this.initCommit_(files[0], message);
       this.treeCache = null;
-      return [first].concat(files.length > 1 ? this.writeFiles(files.slice(1), message) : []);
+      const rest = files.length > 1 ? this.writeFiles(files.slice(1), message, opts) : [];
+      return rest === null ? null : [first].concat(rest);
     }
     if (!refRes.ok) throw new Error('GitHub ref: HTTP ' + refRes.code + ' ' + refRes.text.slice(0, 200));
+
+    // テキスト以外は先に blob を作る（10件ずつ並列）
+    const need = files.filter(f => f.content === undefined && !state.shas[f.path]);
+    for (const batch of chunk_(need, 10)) {
+      if (opts.deadline && Date.now() > opts.deadline) return null;
+      const res = httpAll_(batch.map(f => ({
+        url: `https://api.github.com${this.repoPath_()}/git/blobs`, method: 'post', headers: this.headers_(),
+        json: { content: Utilities.base64Encode(this.blobOf_(f).getBytes()), encoding: 'base64' },
+      })));
+      res.forEach((r, i) => {
+        if (!r.ok) throw new Error(`GitHub blob ${batch[i].path}: HTTP ${r.code} ${r.text.slice(0, 200)}`);
+        state.shas[batch[i].path] = r.json().sha;
+      });
+    }
+
     const headSha = refRes.json().object.sha;
     const baseTree = this.api_(`${this.repoPath_()}/git/commits/${headSha}`).json().tree.sha;
     const tree = this.api_(`${this.repoPath_()}/git/trees`, {
-      method: 'post', json: { base_tree: baseTree, tree: files.map(f => ({ path: this.full_(f.path), mode: '100644', type: 'blob', content: f.content })) },
+      method: 'post',
+      json: {
+        base_tree: baseTree,
+        tree: files.map(f => Object.assign({ path: this.full_(f.path), mode: '100644', type: 'blob' },
+          f.content !== undefined ? { content: f.content } : { sha: state.shas[f.path] })),
+      },
     }).json();
     const commit = this.api_(`${this.repoPath_()}/git/commits`, { method: 'post', json: { message, tree: tree.sha, parents: [headSha] } }).json();
     this.api_(`${this.repoPath_()}/git/refs/heads/${encodeURIComponent(branch)}`, { method: 'patch', json: { sha: commit.sha } });
@@ -155,10 +197,11 @@ class GitHubAdapter {
     return files.map(f => ({ path: f.path, url: this.webUrl(f.path) }));
   }
 
+  blobOf_(f) { return f.blob || DriveApp.getFileById(f.copyFrom).getBlob(); }
+
   initCommit_(f, message) {
-    this.api_(`${this.repoPath_()}/contents/${this.encPath_(this.full_(f.path))}`, {
-      method: 'put', json: { message, content: Utilities.base64Encode(f.content, Utilities.Charset.UTF_8) },
-    });
+    const b64 = f.content !== undefined ? Utilities.base64Encode(f.content, Utilities.Charset.UTF_8) : Utilities.base64Encode(this.blobOf_(f).getBytes());
+    this.api_(`${this.repoPath_()}/contents/${this.encPath_(this.full_(f.path))}`, { method: 'put', json: { message, content: b64 } });
     return { path: f.path, url: this.webUrl(f.path) };
   }
 }

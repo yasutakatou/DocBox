@@ -22,14 +22,14 @@ step('APIキーが無ければ分かりやすいエラー', () => {
   assert.throws(() => run(`LLM.call({system:'s', messages:[{role:'user', content:'x'}]})`), /GEMINI_API_KEY/);
 });
 
-env.props.script.GEMINI_API_KEY = 'AIza-test';
+env.props.script.GEMINI_API_KEY = 'dummy-gemini-key';
 
 step('通常の呼び出し：systemInstruction・モデル・思考パートは除外', () => {
   reply = res(200, { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '考え中', thought: true }, { text: '## 1. 概要\n' }, { text: '本文' }] } }] });
   const r = JSON.parse(run(`JSON.stringify(LLM.call({system:'あなたは担当です', messages:[{role:'user', content:'依頼'}], maxTokens: 4000}))`));
   const s = sent.pop();
   assert.ok(s.url.startsWith('https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent'), s.url);
-  assert.strictEqual(s.headers['x-goog-api-key'], 'AIza-test');
+  assert.strictEqual(s.headers['x-goog-api-key'], 'dummy-gemini-key');
   assert.deepStrictEqual(s.body.systemInstruction, { parts: [{ text: 'あなたは担当です' }] });
   assert.deepStrictEqual(s.body.contents, [{ role: 'user', parts: [{ text: '依頼' }] }]);
   assert.strictEqual(s.body.generationConfig.maxOutputTokens, 4000 + 8192);

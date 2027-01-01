@@ -18,12 +18,13 @@ const repo = {
   'tpl/設計/基本設計書.md': '# 基本設計書\n## 概要\nx\n## 画面\ny',
 };
 let commits = 0;
+const blobs = {};
 const res = (code, body) => ({ getResponseCode: () => code, getContentText: () => (typeof body === 'string' ? body : JSON.stringify(body)), getAllHeaders: () => ({}) });
 ctx.__fetch = (url, p) => {
   const u = new URL(url);
   const m = (p.method || 'get').toLowerCase();
   if (u.host !== 'api.github.com') return res(200, '{}');
-  if (p.headers.Authorization !== 'Bearer ghp_x') return res(401, { message: 'Bad credentials' });
+  if (p.headers.Authorization !== 'Bearer dummy-github-token') return res(401, { message: 'Bad credentials' });
   let path = decodeURIComponent(u.pathname);
   if (path === '/repos/acme/app') return res(200, { full_name: 'acme/app', default_branch: 'main', permissions: { push: true } });
   if (path === '/repos/acme/app/git/trees/main') {
@@ -43,8 +44,14 @@ ctx.__fetch = (url, p) => {
   }
   if (path === '/repos/acme/app/git/ref/heads/main') return res(200, { object: { sha: 'h1' } });
   if (path === '/repos/acme/app/git/commits/h1') return res(200, { tree: { sha: 't1' } });
+  if (path === '/repos/acme/app/git/blobs' && m === 'post') {
+    const b = JSON.parse(p.payload);
+    const sha = 'b' + Object.keys(blobs).length;
+    blobs[sha] = Buffer.from(b.content, b.encoding);
+    return res(201, { sha });
+  }
   if (path === '/repos/acme/app/git/trees' && m === 'post') {
-    JSON.parse(p.payload).tree.forEach(t => { repo[t.path] = t.content; });
+    JSON.parse(p.payload).tree.forEach(t => { repo[t.path] = t.content !== undefined ? t.content : blobs[t.sha]; });
     return res(201, { sha: 't2' });
   }
   if (path === '/repos/acme/app/git/commits' && m === 'post') { commits++; return res(201, { sha: 'c2' }); }
@@ -58,7 +65,7 @@ step('接続確認（トークン無し→既定トークン→不正トーク�
   const b = JSON.parse(mk('https://github.com/acme/app/tree/main/design'));
   const p = JSON.parse(run(`JSON.stringify(Registry.create({name:'G', sources:[${JSON.stringify(b.loc)}]}))`));
   assert.throws(() => run(`createAdapter_(Registry.get('${p.id}'), Registry.get('${p.id}').sources[0])`), /GITHUB_TOKEN/);
-  env.props.script.GITHUB_TOKEN = 'ghp_x';
+  env.props.script.GITHUB_TOKEN = 'dummy-github-token';
   const hc = JSON.parse(run(`JSON.stringify(createAdapter_(Registry.get('${p.id}'), Registry.get('${p.id}').sources[0]).healthCheck())`));
   assert.ok(hc.ok, JSON.stringify(hc));
   assert.strictEqual(hc.name, 'acme/app/design');
@@ -91,6 +98,23 @@ step('書き込み：新しいフォルダに1コミットで保存', () => {
   assert.ok(r[0].url.endsWith('/blob/main/design/docs/%E6%96%B0%E8%A6%8F/2026/a.md'), r[0].url);
 });
 
+step('画像などのバイナリも書ける（Driveのファイルから blob を作成）・既存パスの判定', () => {
+  const img = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255, 128]);
+  const f = env.file(env.folder('tmp').getId(), 'logo.png', '');
+  Object.values(env.drive.items).find(x => x.name === 'logo.png').data = img;
+  const before = commits;
+  const r = JSON.parse(run(`JSON.stringify(${A()}.writeFiles([{ path: 'assets/logo.png', copyFrom: '${f.getId()}' }, { path: 'assets/a.md', content: 'x' }], 'm', { state: {} }))`));
+  assert.strictEqual(r.length, 2);
+  assert.deepStrictEqual(repo['design/assets/logo.png'], img);
+  assert.strictEqual(repo['design/assets/a.md'], 'x');
+  assert.strictEqual(commits, before + 1, '1コミット');
+  const ex = JSON.parse(run(`JSON.stringify(${A()}.existingPaths(['assets/logo.png', 'nothing.md']))`));
+  assert.deepStrictEqual(ex, { 'assets/logo.png': true });
+  // 時間切れなら null を返し、作った blob を state に残す
+  const st = JSON.parse(run(`(function(){ const st = {}; const r = ${A()}.writeFiles([{ path: 'x.png', copyFrom: '${f.getId()}' }], 'm', { state: st, deadline: Date.now() - 1 }); return JSON.stringify({ r, st }); })()`));
+  assert.strictEqual(st.r, null);
+});
+
 step('テンプレート置き場（GitHub）：一覧・フォルダ・共通ルール', () => {
   const b = JSON.parse(mk('https://github.com/acme/app/tree/main/tpl'));
   run(`Registry.update('${env.pid}', p => { p.templateStore = ${JSON.stringify(b.loc)}; })`);
@@ -99,7 +123,7 @@ step('テンプレート置き場（GitHub）：一覧・フォルダ・共通�
   assert.deepStrictEqual(idx.templates.items.find(t => t.name === '基本設計書').headings, ['概要', '画面']);
   assert.deepStrictEqual(idx.templates.folders, ['設計']);
   assert.ok(/敬体/.test(idx.templates.rules));
-  assert.deepStrictEqual(idx.sources[JSON.parse(run(`JSON.stringify(Registry.get('${env.pid}').sources[0].id)`))].folders.sort(), ['docs', 'docs/api', 'docs/新規', 'docs/新規/2026', 'src']);
+  assert.deepStrictEqual(idx.sources[JSON.parse(run(`JSON.stringify(Registry.get('${env.pid}').sources[0].id)`))].folders.sort(), ['assets', 'docs', 'docs/api', 'docs/新規', 'docs/新規/2026', 'src']);
 });
 
 console.log(failures ? `\n${failures} 件失敗` : '\nすべて成功');

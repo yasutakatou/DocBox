@@ -14,11 +14,16 @@
  *   ※ Google Drive は認証情報不要（このGASをデプロイしたGoogleアカウントの権限で読み書き）
  *
  *  任意：その他
- *   ADMIN_USER_IDS            案件の登録・削除をできる人の Slack ユーザーID（カンマ区切り）。未設定なら全員
+ *   ADMIN_USER_IDS            管理者の Slack ユーザーID（カンマ区切り）。案件・アクセス制限の登録や削除ができ、
+ *                             アクセス制限のかかったフォルダもすべて使える。未設定なら全員が登録・削除できる（アクセス制限を使うなら必ず設定）
  *   SLACK_TEAM_ID             受け付けるワークスペースID（T…）。設定すると他ワークスペースからの要求を拒否
  *   GEMINI_MODEL              既定 gemini-flash-latest（例: gemini-2.5-pro に固定してもよい）
  *   VERTEX_PROJECT_ID / VERTEX_LOCATION   Vertex AI 経由で呼ぶ場合（VERTEX_LOCATION の既定は global）
  *   OUTPUT_DIR                保存先フォルダの初期選択（そのフォルダがあれば選ばれた状態で開く）。既定 docbot
+ *   ZIP_MAX_MB                受け付けるZIPの大きさの上限（MB）。既定 10
+ *   ZIP_MAX_FILES             ZIPの中のファイル数の上限。既定 300
+ *   AUDIT_SHEET_ID            監査ログを書くスプレッドシートのID。未指定なら作業用フォルダに自動作成
+ *   ACL_SHEET_ID              アクセス制限の表（スプレッドシート）のID。未指定なら作業用フォルダに自動作成
  *   ROOT_FOLDER_ID            作業用Driveフォルダ。未指定なら自動作成
  */
 
@@ -36,6 +41,10 @@ const APP = {
   FOLDER_DEPTH: 3,                      // フォルダの選択肢に出す深さ
   MAX_FOLDERS_PER_LOC: 150,
   MAX_SELECT_OPTIONS: 100,              // Slackの選択メニューの上限
+  STEP_BUDGET_MS: 150 * 1000,           // 1ステップで使う時間の目安（超えたら次の実行で続きから）
+  ZIP_MAX_MB: 10,                       // GASのメモリ上限を考えた既定値
+  ZIP_MAX_FILES: 300,
+  ZIP_MAX_TOTAL_MB: 60,                 // 展開後の合計（ZIP爆弾よけ）
   TEXT_EXT: ['md', 'markdown', 'txt', 'rst', 'adoc', 'json', 'yaml', 'yml', 'xml', 'csv', 'sql',
     'js', 'ts', 'tsx', 'jsx', 'gs', 'py', 'java', 'kt', 'go', 'rb', 'php', 'cs', 'swift', 'rs',
     'c', 'h', 'cpp', 'hpp', 'scala', 'sh', 'tf', 'proto', 'graphql', 'html', 'css', 'scss', 'vue', 'toml', 'ini', 'properties'],
@@ -224,3 +233,39 @@ function parseFrontMatter_(text) {
   });
   return { meta, body: s.slice(m[0].length) };
 }
+
+/** ZIPの振り分け先の既定のフォルダ構成（テンプレート置き場の _folders.md で上書きできる） */
+const DEFAULT_FOLDER_TREE = `project-root/
+├── 01_docs/              # ドキュメント全般
+│   ├── requirements/     # 要件定義・仕様
+│   ├── design/           # 設計書（基本/詳細・構成図など）
+│   ├── meetings/         # 議事録・打合せメモ
+│   └── manuals/          # ユーザー向け・運用向けマニュアル
+│
+├── 02_src/               # ソースコード（アプリ本体）
+│   ├── frontend/
+│   ├── backend/
+│   └── common/           # 共通モジュール・ライブラリ
+│
+├── 03_tests/             # テスト関連
+│   ├── test-cases/       # テスト仕様書・観点表
+│   ├── test-data/        # テストデータ
+│   └── results/          # テスト結果・エビデンス
+│
+├── 04_infra/             # インフラ・環境構成
+│   ├── config/           # 各環境の設定ファイル
+│   ├── scripts/          # 構築・デプロイ用スクリプト
+│   └── docker/           # コンテナ定義など
+│
+├── 05_ops/               # 運用関連
+│   ├── runbooks/         # 運用手順書・障害対応手順
+│   ├── monitoring/       # 監視設定・ダッシュボード定義
+│   ├── backup/           # バックアップ手順・設定
+│   └── logs/             # ログ保管（必要に応じて）
+│
+├── 06_assets/            # 画像・素材・データファイルなど
+│
+├── 07_tmp/               # 一時ファイル・作業中の置き場（Git管理外推奨）
+│
+├── README.md             # プロジェクト概要・各フォルダの説明
+└── CHANGELOG.md          # 変更履歴`;

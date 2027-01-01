@@ -30,7 +30,9 @@ const Pipeline = {
   s_select(project, job) {
     const idx = ProjectIndex.refresh(project);
     job.candidates = Templates.rank((idx.templates && idx.templates.items) || [], job.request).map(t => t.id);
-    job.folders = ProjectIndex.folderList(project, idx, 'sources');
+    const vis = Acl.visibleFolders(project, ProjectIndex.folderList(project, idx, 'sources'), job.user, job.channel);
+    job.folders = vis.folders;
+    job.hiddenFolders = vis.hidden;
     job.step = 'await_template';
     Slack.update(job.channel, job.statusTs, SlackUI.selection(project, job, idx));
     return false;
@@ -71,20 +73,22 @@ const Pipeline = {
     const scope = job.scope || [];
     const all = [];
     const warnings = [];
+    // アクセス制限：実際に検索を始めた人（ボタンを押した人）と、このチャンネルで判定する
+    const allow = Acl.readPredicate(project, job.selectedBy || job.user, job.channel);
     (project.sources || []).forEach(loc => {
       const mine = scope.filter(s => s.l === loc.id);
       if (scope.length && !mine.length) return; // 範囲外の置き場は検索しない
       const within = mine.some(s => !s.p) ? [] : mine.map(s => s.p);
       try {
-        createAdapter_(project, loc).search(kws, { limit: 10, within }).forEach(h => {
-          all.push({ path: `${loc.label} › ${h.path}`, url: h.url, text: h.text });
+        createAdapter_(project, loc).search(kws, { limit: 10, within, allow: p => allow(loc.id, p) }).forEach(h => {
+          all.push({ lid: loc.id, rel: h.path, path: `${loc.label} › ${h.path}`, url: h.url, text: h.text });
         });
       } catch (e) {
         console.warn('search', loc.id, e);
         warnings.push(`${loc.label}: ${String(e.message).slice(0, 120)}`);
       }
     });
-    try { Library.search(project, kws, 5, scope).forEach(d => all.push(d)); } catch (e) { console.warn('library', e); }
+    try { Library.search(project, kws, 5, scope, allow).forEach(d => all.push(d)); } catch (e) { console.warn('library', e); }
 
     // 同じURLの重複と、テンプレート置き場のファイルを除く
     const idx = ProjectIndex.cached(project);
@@ -98,9 +102,18 @@ const Pipeline = {
       if (used >= APP.SOURCE_CHAR_BUDGET) return;
       const text = h.text.slice(0, APP.SOURCE_CHAR_BUDGET - used);
       used += text.length;
-      job.context.push({ path: h.path, url: h.url || '', text });
+      job.context.push({ path: h.path, url: h.url || '', text, lid: h.lid, rel: h.rel });
     });
     job.searchWarnings = warnings;
+
+    // 制限付きフォルダの内容を使ったか（使った場合、保存先は同じ制限のフォルダの中に限る）
+    const rules = Acl.rules(project.id);
+    const usedRules = {};
+    job.context.forEach(c => { const r = c.lid ? Acl.ruleFor(rules, c.lid, c.rel) : null; if (r) usedRules[r.id] = r; });
+    job.usedRules = Object.keys(usedRules);
+    if (job.usedRules.length) {
+      Audit.log('制限付きフォルダの検索', project, job.selectedBy || job.user, job.usedRules.map(id => Acl.describe(project, usedRules[id])).join('、'), '許可', `チャンネル ${job.channel}／依頼「${String(job.request).slice(0, 80)}」`);
+    }
 
     const found = `✅ ソースを検索（範囲：${job.scopeLabel || 'すべて'}）：${job.context.length}件` + (warnings.length ? `　⚠️ 読めなかった置き場 ${warnings.length}件` : '');
     if (job.mode === 'web') { job.step = 'research_template'; this.status_(job, '🌐 Webの公開事例を調べ、文書の特徴を抜き出しています…', found); }
@@ -322,6 +335,8 @@ ${job.tpl.checklist || '（なし）'}
       `[docbot] ${job.plan.document_title} を追加（承認: ${job.approvedBy}）`);
     const url = res[0] && res[0].url;
     Library.add(project, { title: job.plan.document_title, url, l: loc.id, path: job.target.path, where: loc.label }, markdown);
+    Audit.log('生成物の配置', project, job.approvedBy, `${Locations.short(loc)} › ${job.target.path}`, '成功',
+      (job.usedRules || []).length ? '制限付きフォルダの内容を含む' : '');
     ProjectIndex.invalidate(project.id); // 新しいフォルダを一覧に反映
 
     const where = `${Locations.short(loc)} › ${job.target.path}`;
