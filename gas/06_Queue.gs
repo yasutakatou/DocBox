@@ -33,14 +33,20 @@ const Jobs = {
 const Queue = {
   KEY: 'JOB_QUEUE',
   read_() { return Store.getJson(this.KEY) || []; },
-  key_(it) { return it.j ? 'j:' + it.j : `t:${it.task}:${it.p}:${it.l || ''}`; },
-  enqueue(item, front) {
+  key_(it) {
+    if (it.act) return it.j ? `a:${it.act}:${it.j}` : 'a:' + it.id; // モーダル送信の続き（同じ依頼への二重送信はまとめる）
+    if (it.task) return it.id ? 't:' + it.id : `t:${it.task}:${it.p}:${it.l || ''}`;
+    return 'j:' + it.j;
+  },
+  enqueue(item, front) { this.enqueueMany([item], front); },
+  /** まとめて登録（ロックとトリガーの確認を1回で済ませる） */
+  enqueueMany(items, front) {
+    if (!items.length) return;
     withLock_(() => {
-      const k = this.key_(item);
-      const q = this.read_().filter(x => this.key_(x) !== k);
-      const it = Object.assign({ at: Date.now() }, item);
-      if (front) q.unshift(it); else q.push(it);
-      Store.setJson(this.KEY, q);
+      const keys = items.map(it => this.key_(it));
+      const q = this.read_().filter(x => keys.indexOf(this.key_(x)) < 0);
+      const add = items.map(it => Object.assign({ at: Date.now() }, it));
+      Store.setJson(this.KEY, front ? add.concat(q) : q.concat(add));
     });
     ensureWorker_();
   },
@@ -89,6 +95,15 @@ function runWorker() {
     let item;
     while (hasTime() && (item = Queue.dequeue())) {
       if (item.task) { runTask_(item); continue; }
+      if (item.act) {
+        let next = null;
+        try { next = runAction_(item); } catch (err) {
+          console.error('action', item.act, err && err.stack || err);
+          try { notify_(item.u, item.ch, { text: `⚠️ ${err.message}（DocBot 版：${APP.VERSION}）` }); } catch (e) { /* noop */ }
+        }
+        if (!next) continue;
+        item = next; // 続けてジョブを進める
+      }
       let more = true;
       while (more && hasTime()) more = processJobStep_(item);
       if (more) { Queue.enqueue(item, true); break; }
@@ -129,6 +144,7 @@ function processJobStep_(item) {
 
 /* ───────── 小さな作業 ───────── */
 function runTask_(item) {
+  if (item.task === 'refresh') { refreshMenus_(item.u, item.ru); return; } // ホームタブ・メニューの表示の更新
   const project = Registry.get(item.p);
   if (!project) return;
   try {

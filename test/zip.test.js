@@ -167,7 +167,7 @@ step('DMでZIPを送る → 展開 → Geminiが判定 → 振り分け案（添
 step('配置先モーダル → 新しいフォルダ「project-root」の下へ配置（同名は日付付きの別名）', () => {
   const btn = job.zipPlanBlocks.flatMap(b => b.elements || []).find(e => e.action_id === 'zip_open');
   interact({ type: 'block_actions', trigger_id: 't', actions: [btn], container: { type: 'message', message_ts: job.zipPlanTs, channel_id: 'D1' }, message: { blocks: job.zipPlanBlocks } });
-  const view = JSON.parse(lastCall('views.open').params.view);
+  const view = env.lastView();
   assert.deepStrictEqual(checkBlocks(view.blocks, 'modal'), []);
   const folderSel = view.blocks.find(b => b.block_id === 'folder').element;
   const key = folderSel.option_groups[0].options.find(o => o.text.text === '案件A').value;
@@ -180,7 +180,7 @@ step('配置先モーダル → 新しいフォルダ「project-root」の下へ
   values.policy = { v: { type: 'radio_buttons', selected_option: { value: 'rename' } } };
   values[unsureBlock.block_id] = { v: { type: 'static_select', selected_option: { value: '07_tmp' } } };
   const res = interact({ type: 'view_submission', view: Object.assign({}, view, { state: { values } }) });
-  assert.strictEqual(res.body, '');
+  assert.ok(env.isAck(res));
   env.runWorker();
   const j = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job.id}'))`));
   assert.strictEqual(j.step, 'done', j.lastError);

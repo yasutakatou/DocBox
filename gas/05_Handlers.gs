@@ -37,7 +37,7 @@ function handleEvent_(body) {
     onUserText_(req);
   } catch (err) {
     console.error(err && err.stack || err);
-    try { Slack.post(req.channel, req.threadTs, { text: '⚠️ ' + err.message }); } catch (e) { /* noop */ }
+    try { Slack.post(req.channel, req.threadTs, { text: `⚠️ ${err.message}（DocBot 版：${APP.VERSION}）` }); } catch (e) { /* noop */ }
   }
   return text_('');
 }
@@ -90,7 +90,7 @@ function handleCommand_(p) {
     if (/not_in_channel|channel_not_found/.test(err.slackError || '')) {
       return ephemeral({ text: 'このチャンネルにDocBotを招待してから、もう一度実行してください（`/invite @DocBot`）。' });
     }
-    return ephemeral({ text: '⚠️ ' + err.message });
+    return ephemeral({ text: `⚠️ ${err.message}（DocBot 版：${APP.VERSION}）` });
   }
   return text_('');
 }
@@ -122,7 +122,7 @@ function beginJob_(project, req, replaceTs) {
     const job = Jobs.create(project, Object.assign(base, {
       step: 'await_template',
       candidates: Templates.rank((index.templates && index.templates.items) || [], req.text).map(t => t.id),
-      folders: vis.folders, hiddenFolders: vis.hidden,
+      tplItems: tplItemsOf_(index), folders: vis.folders, hiddenFolders: vis.hidden,
     }));
     show(SlackUI.selection(project, job, index));
     return job;
@@ -131,6 +131,11 @@ function beginJob_(project, req, replaceTs) {
   const job = Jobs.create(project, Object.assign(base, { step: 'select', statusTs: replaceTs || ack.ts }));
   Queue.enqueue({ p: project.id, j: job.id });
   return job;
+}
+
+/** 選択画面に出すテンプレート（ジョブに控えておき、画面を描き直すときに使う） */
+function tplItemsOf_(index) {
+  return ((index && index.templates && index.templates.items) || []).slice(0, APP.MAX_SELECT_OPTIONS).map(t => ({ id: t.id, name: t.name, label: t.label }));
 }
 
 function showTemplateList_(req) {
@@ -156,7 +161,7 @@ function handleInteraction_(payload) {
       const first = (payload.view.blocks || []).filter(b => b.type === 'input')[0];
       return first ? json_({ response_action: 'errors', errors: { [first.block_id]: String(err.message).slice(0, 200) } }) : text_('');
     }
-    tell_(payload, '⚠️ ' + err.message);
+    tell_(payload, `⚠️ ${err.message}（DocBot 版：${APP.VERSION}）`);
   }
   return text_('');
 }
@@ -195,10 +200,14 @@ function onBlockAction_(payload) {
   if (['proj_new', 'proj_edit', 'proj_delete', 'src_add', 'tpl_set', 'loc_menu', 'loc_menu_seed', 'acl_add', 'acl_menu'].indexOf(id) >= 0) return onManage_(payload, id, v, user);
   if (id === 'proj_pick' || id === 'proj_pick_menu') return onProjectPick_(payload, v);
 
+  // モーダルを開くボタンは、先に「読み込んでいます…」で開く（trigger_id は3秒で使えなくなるため、重い読み込みより先に）
+  const MODAL_TITLES = { scope_open: '検索の設定', tpl_save: 'テンプレートの保存先', place_open: '保存先を選ぶ', zip_open: 'ZIPの配置先' };
+  if (MODAL_TITLES[id]) payload._viewId = Slack.openView(payload.trigger_id, SlackUI.loadingModal(MODAL_TITLES[id])).view.id;
+  const say = text => (payload._viewId ? showModal_(payload, SlackUI.noticeModal('お知らせ', text)) : tell_(payload, text));
   const project = Registry.get(v.p);
-  if (!project) return tell_(payload, '案件が見つかりません（削除された可能性があります）。');
+  if (!project) return say('案件が見つかりません（削除された可能性があります）。');
   const job = v.j && Jobs.load(project, v.j);
-  if (!job) return tell_(payload, 'この依頼の情報が見つかりません。もう一度依頼してください。');
+  if (!job) return say('この依頼の情報が見つかりません。もう一度依頼してください。');
   return onJobAction_(payload, project, job, id, v);
 }
 
@@ -289,32 +298,38 @@ function onProjectPick_(payload, v) {
   const project = Registry.get(v.p);
   if (!project) return tell_(payload, '案件が見つかりません。');
   const req = JSON.parse(raw);
-  if (req.zip) return beginZipJob_(project, req, payload.container && payload.container.message_ts);
-  beginJob_(project, req, payload.container && payload.container.message_ts);
+  // 「どの案件ですか？」は消して、選択画面を新しく出す（本人だけに見えるメッセージでも動くように）
+  Slack.respond(payload.response_url, { delete_original: true });
+  if (req.zip) return beginZipJob_(project, req, null);
+  beginJob_(project, req, null);
 }
 
 /* ───────── 依頼ごとの操作 ───────── */
+/** 「読み込んでいます…」で開いたモーダルを差し替える */
+function showModal_(payload, view) { return Slack.api('views.update', { view_id: payload._viewId, view }); }
+
 function onJobAction_(payload, project, job, id, v) {
   const user = payload.user.id;
   const msgTs = payload.container && payload.container.message_ts;
   const blocks = payload.message && payload.message.blocks;
-  const already = () => tell_(payload, 'この操作はすでに処理済みです。');
-  const state = (payload.state && payload.state.values) || {};
+  const say = text => (payload._viewId ? showModal_(payload, SlackUI.noticeModal('お知らせ', text)) : tell_(payload, text));
+  const already = () => say('この操作はすでに処理済みです。');
+  const meta = { p: project.id, j: job.id, ts: msgTs, ch: job.channel };
 
   switch (id) {
     case 'tpl_pick': case 'tpl_menu': case 'tpl_web': {
       if (job.step !== 'await_template') return already();
-      const web = state.opt && state.opt.opt_web && (state.opt.opt_web.selected_options || []).length > 0;
-      const scopeKeys = ((state.scope && state.scope.scope && state.scope.scope.selected_options) || []).map(o => o.value);
+      // 検索の設定は「⚙️ 変更する」のモーダルで決めたもの（job.scope / job.useWebPref）
       job.mode = id === 'tpl_web' ? 'web' : 'template';
       job.templateId = job.mode === 'template' ? v.t : null;
       if (job.mode === 'template') {
         const idx = ProjectIndex.cached(project);
-        const t = idx && idx.templates && idx.templates.items.filter(x => x.id === v.t)[0];
+        const t = ((idx && idx.templates && idx.templates.items) || job.tplItems || []).filter(x => x.id === v.t)[0];
         job.templateName = t ? t.name : '';
       }
-      job.useWeb = job.mode === 'web' || web;
-      job.scope = (job.folders || []).filter(f => scopeKeys.indexOf(f.k) >= 0).map(f => ({ l: f.l, p: f.p }));
+      applyScopeSettings_(project, job); // 「検索の設定」で決めた内容（画面の更新が済む前に押されても反映する）
+      job.useWeb = job.mode === 'web' || !!job.useWebPref;
+      job.scope = job.scope || [];
       // 選んだフォルダを、押した人がこのチャンネルで検索してよいか
       const rules = Acl.rules(project.id);
       const denied = job.scope.map(s => ({ s, c: Acl.canRead(rules, user, job.channel, s.l, s.p) })).filter(x => !x.c.ok);
@@ -333,16 +348,20 @@ function onJobAction_(payload, project, job, id, v) {
       Queue.enqueue({ p: project.id, j: job.id });
       return;
     }
+    case 'scope_open':
+      if (job.step !== 'await_template') return already();
+      applyScopeSettings_(project, job);
+      return showModal_(payload, SlackUI.scopeModal(meta, project, job));
     case 'job_cancel':
       if (['await_template', 'await_template_ok', 'await_zip'].indexOf(job.step) < 0) return already();
-      if (job.kind === 'zip') Pipeline.zipCleanup_(job);
+      if (job.kind === 'zip') zipCleanup_(job);
       job.step = 'cancelled';
       Jobs.save(job);
       return Slack.update(job.channel, msgTs, SlackUI.resolved(blocks, `取り消しました（<@${user}>）`));
 
     case 'tpl_save': // 保存先フォルダを選ぶモーダル
       if (job.step !== 'await_template_ok') return already();
-      return Slack.openView(payload.trigger_id, SlackUI.saveModal('template', { p: project.id, j: job.id, ts: msgTs }, project, job));
+      return showModal_(payload, SlackUI.saveModal('template', meta, project, job));
     case 'tpl_ok': // テンプレートに追加せずに作成
       if (job.step !== 'await_template_ok') return already();
       job.step = 'outline';
@@ -355,16 +374,16 @@ function onJobAction_(payload, project, job, id, v) {
       if (job.step !== 'await_approval') return already();
       {
         const folders = Acl.filterWritable(project, job.folders, user, job.usedRules);
-        if (!folders.length) return tell_(payload, job.usedRules && job.usedRules.length
+        if (!folders.length) return say(job.usedRules && job.usedRules.length
           ? '🔒 アクセス制限のあるフォルダの内容を使ったため、保存できるのは同じ制限のフォルダの中だけですが、あなたが保存できるフォルダがありません。'
           : '🔒 あなたが保存できるフォルダがありません。');
-        return Slack.openView(payload.trigger_id, SlackUI.saveModal('place', { p: project.id, j: job.id, ts: msgTs }, project, Object.assign({}, job, { folders })));
+        return showModal_(payload, SlackUI.saveModal('place', meta, project, Object.assign({}, job, { folders })));
       }
     case 'zip_open': {
       if (job.step !== 'await_zip') return already();
       const folders = Acl.filterWritable(project, job.folders, user, []);
-      if (!folders.length) return tell_(payload, '🔒 あなたが配置できるフォルダがありません。');
-      return Slack.openView(payload.trigger_id, SlackUI.zipModal({ p: project.id, j: job.id, ts: msgTs }, project, job, folders));
+      if (!folders.length) return say('🔒 あなたが配置できるフォルダがありません。');
+      return showModal_(payload, SlackUI.zipModal(meta, project, job, folders));
     }
     case 'place_ng':
       if (job.step !== 'await_approval') return already();
@@ -384,6 +403,12 @@ function scopeLabel_(project, scope) {
 }
 
 /* ───────── モーダルの送信 ───────── */
+/*
+ * ───────── モーダルの送信 ─────────
+ * Slackは3秒以内の応答を求める（超えると「Slack になかなか接続できません」と出る）。
+ * そこで送信時は入力の確認だけをして、すぐに「受け付けました」の画面に切り替える。
+ * Driveやスプレッドシートの読み書き、メッセージの更新などの重い処理は、キュー経由でワーカーが行う（runAction_）。
+ */
 function onViewSubmission_(payload) {
   const view = payload.view;
   const meta = JSON.parse(view.private_metadata || '{}');
@@ -396,6 +421,7 @@ function onViewSubmission_(payload) {
 
   if (cb === 'save_place' || cb === 'save_template') return onSaveSubmit_(cb, meta, val, errors, fail, user);
   if (cb === 'save_zip') return onZipSubmit_(meta, vals, val, errors, fail, user);
+  if (cb === 'scope_save') return onScopeSubmit_(meta, vals, errors, fail, user);
 
   if (!isAdmin_(user)) { errors[(view.blocks.filter(b => b.type === 'input')[0] || {}).block_id] = '管理者だけが変更できます。'; return fail(); }
   const convs = b => (vals[b] && vals[b].v && vals[b].v.selected_conversations) || [];
@@ -405,6 +431,7 @@ function onViewSubmission_(payload) {
     if (!val(urlBlock)) { if (val(authBlock)) errors[urlBlock] = 'トークンを使う場合はURLも入力してください。'; return null; }
     try { return Locations.build(val(urlBlock), val(authBlock), labelBlock ? val(labelBlock) : ''); } catch (e) { errors[e.field === 'auth' ? authBlock : urlBlock] = e.message; return null; }
   };
+  let notice = '保存しました。ホームタブの表示は少しあとで更新されます。';
 
   if (cb === 'proj_new') {
     const name = val('name');
@@ -422,6 +449,7 @@ function onViewSubmission_(payload) {
     tasks.push({ task: 'init', p: project.id, u: user, ch: meta.ch });
     if (src) tasks.push({ task: 'check', p: project.id, l: src.loc.id, u: user, ch: meta.ch });
     if (tpl) tasks.push({ task: 'check', p: project.id, l: tpl.loc.id, u: user, ch: meta.ch });
+    notice = `案件「${name}」を登録しました。` + (src || tpl ? '置き場への接続を確かめて、結果をお知らせします（1分ほど）。' : '');
   } else if (cb === 'proj_edit') {
     const name = val('name');
     if (!name) errors.name = '案件名を入力してください。';
@@ -433,22 +461,18 @@ function onViewSubmission_(payload) {
       if (val('out_src')) p.outputSourceId = val('out_src');
     });
   } else if (cb === 'acl_save') {
-    const raw = val('folder');
-    const sep = raw.indexOf('|');
-    const l = raw.slice(0, sep), p = raw.slice(sep + 1);
-    const project = Registry.must(meta.p);
+    const f = parseFolderVal_(val('folder'));
     const users = (vals.users && vals.users.v && vals.users.v.selected_users) || [];
     const groups = ((vals.groups && vals.groups.v && vals.groups.v.selected_options) || [])
       .map(o => ({ id: o.value, handle: String(o.text.text).replace(/^@/, '').replace(/（.*$/, '') }));
     const write = ((vals.opts && vals.opts.v && vals.opts.v.selected_options) || []).some(o => o.value === 'write');
-    if (sep < 0 || !findLocation_(project, l)) errors.folder = 'フォルダを選んでください。';
-    else if (Acl.rules(project.id).some(r => r.l === l && r.p === p && r.id !== meta.r)) errors.folder = 'このフォルダには、すでにアクセス制限があります。一覧の「編集」から変更してください。';
+    if (!f) errors.folder = 'フォルダを選んでください。';
     if (!users.length && !groups.length) errors.users = '許可するユーザーか、ユーザーグループを1つ以上選んでください。';
     if (Object.keys(errors).length) return fail();
-    const rule = { l, p, users, groups, channels: convs('channels'), write };
-    Acl.upsert(project, rule, meta.r);
-    Audit.log(meta.r ? 'アクセス制限の変更' : 'アクセス制限の追加', project, user, Acl.describe(project, rule), '成功',
-      `ユーザー ${users.join(' ') || 'なし'}／グループ ${groups.map(g => '@' + g.handle).join(' ') || 'なし'}／チャンネル ${rule.channels.join(' ') || 'DMのみ'}${write ? '／保存も制限' : ''}`);
+    // 表への書き込み・重複の確認・監査ログはワーカーで行う
+    tasks.push({ act: 'acl', id: uid_('a'), p: meta.p, u: user, ch: meta.ch, ru: meta.ru, d: { rule: { l: f.l, p: f.p, users, groups, channels: convs('channels'), write }, oldId: meta.r || '' } });
+    Queue.enqueueMany(tasks);
+    return ack_('受け付けました', 'アクセス制限を表に書き込みます。終わったらお知らせします（1分ほど）。\n同じフォルダにすでに制限がある場合は、書き込まずにお知らせします。');
   } else if (cb === 'loc_save') {
     const built = buildLoc('url', 'auth', 'label');
     if (!built) { if (!errors.url && !errors.auth) errors.url = 'URLを入力してください。'; return fail(); }
@@ -463,91 +487,176 @@ function onViewSubmission_(payload) {
     Registry.setSecret(meta.p, built.loc.id, built.secret);
     ProjectIndex.invalidate(meta.p);
     tasks.push({ task: 'check', p: meta.p, l: built.loc.id, u: user, ch: meta.ch });
+    notice = '置き場を登録しました。接続を確かめて、結果をお知らせします（1分ほど）。';
   }
 
-  refreshMenus_(user, meta.ru);
-  tasks.forEach(t => Queue.enqueue(t));
-  return text_(''); // モーダルを閉じる
+  tasks.push({ task: 'refresh', id: uid_('t'), u: user, ru: meta.ru }); // ホームタブとメニューの更新もワーカーで
+  Queue.enqueueMany(tasks);
+  return ack_('受け付けました', notice);
 }
 
-/** 保存先フォルダのモーダル（生成物 / テンプレート） */
-function onSaveSubmit_(cb, meta, val, errors, fail, user) {
-  const project = Registry.must(meta.p);
-  const job = Jobs.load(project, meta.j);
-  const tpl = cb === 'save_template';
-  if (!job || job.step !== (tpl ? 'await_template_ok' : 'await_approval')) { errors.folder = 'この操作はすでに処理済みです。'; return fail(); }
+/** モーダルを「受け付けました」の画面に切り替える（すぐに応答できる） */
+function ack_(title, text) {
+  return json_({ response_action: 'update', view: SlackUI.noticeModal(title, text) });
+}
 
-  const folder = ((tpl ? job.tplFolders : job.folders) || []).filter(f => f.k === val('folder'))[0];
-  if (!folder) errors.folder = '保存先フォルダを選んでください。';
+/** 保存先フォルダのモーダル（生成物 / テンプレート）：入力だけ確かめて、ワーカーへ */
+function onSaveSubmit_(cb, meta, val, errors, fail, user) {
+  const tpl = cb === 'save_template';
+  if (!val('folder')) errors.folder = '保存先フォルダを選んでください。';
   let newDir = '';
   try { newDir = normalizeNewDir_(val('newdir')); } catch (e) { errors.newdir = e.message; }
   const name = val('fname');
   if (!name) errors.fname = tpl ? 'テンプレート名を入力してください。' : 'ファイル名を入力してください。';
   if (Object.keys(errors).length) return fail();
-
-  const dir = joinPath_(folder.p, newDir);
-  const loc = findLocation_(project, folder.l);
-  if (!loc) { errors.folder = '置き場が見つかりません（削除された可能性があります）。'; return fail(); }
-  if (!tpl && !Acl.filterWritable(project, [{ l: folder.l, p: dir }], user, job.usedRules).length) { errors.folder = '🔒 このフォルダには保存できません。'; return fail(); }
-  const fileName = normalizeFileName_(tpl ? safeFileName_(name) : name, 'document');
-  const path = joinPath_(dir, fileName);
-  const where = `${Locations.short(loc)} › ${path}`;
-
-  if (tpl) {
-    if ((job.tplPaths || []).indexOf(path) >= 0) { errors.fname = '同じ名前のテンプレートがそのフォルダにあります。別の名前にしてください。'; return fail(); }
-    job.newTemplate.name = name;
-    job.tplTarget = { l: loc.id, path };
-    job.step = 'save_template';
-    job.approvedTemplateBy = user;
-  } else {
-    job.target = { l: loc.id, path, dir };
-    job.step = 'place';
-    job.approvedBy = user;
-  }
-  Jobs.save(job);
-  Registry.update(project.id, p => { p.lastDir = p.lastDir || {}; p.lastDir[(tpl ? 'tpl_' : '') + loc.id] = dir; });
-
-  const line = tpl
-    ? `⏳ <@${user}> さんの承認で、テンプレートを \`${esc_(where)}\` に追加してから作成します…`
-    : `⏳ <@${user}> さんの承認で、\`${esc_(where)}\` に追加しています…`;
-  try {
-    const cur = tpl ? job.proposalBlocks : job.resultBlocks;
-    Slack.update(job.channel, meta.ts, SlackUI.resolved(cur, line));
-  } catch (e) { console.warn(e); }
-  Queue.enqueue({ p: project.id, j: job.id });
-  return text_('');
+  Queue.enqueue({ act: tpl ? 'save_template' : 'save_place', p: meta.p, j: meta.j, u: user, ts: meta.ts, ch: meta.ch, d: { folder: val('folder'), newDir, name } });
+  return ack_('受け付けました', tpl
+    ? 'テンプレートを追加してから、文書を作ります。進み具合はスレッドのメッセージに表示されます（1分ほどで始まります）。'
+    : 'ソース置き場に追加します。終わると、スレッドのメッセージが「追加しました」に変わります（1分ほど）。');
 }
 
-/** ZIPの配置先モーダル */
+/** ZIPの配置先モーダル：入力だけ確かめて、ワーカーへ */
 function onZipSubmit_(meta, vals, val, errors, fail, user) {
-  const project = Registry.must(meta.p);
-  const job = Jobs.load(project, meta.j);
-  if (!job || job.step !== 'await_zip') { errors.folder = 'この操作はすでに処理済みです。'; return fail(); }
-  const folder = (job.folders || []).filter(f => f.k === val('folder'))[0];
-  if (!folder) errors.folder = '配置先フォルダを選んでください。';
+  if (!val('folder')) errors.folder = '配置先フォルダを選んでください。';
   let newDir = '';
   try { newDir = normalizeNewDir_(val('newdir')); } catch (e) { errors.newdir = e.message; }
   if (Object.keys(errors).length) return fail();
-  const base = joinPath_(folder.p, newDir);
-  if (!Acl.filterWritable(project, [{ l: folder.l, p: base }], user, []).length) { errors.folder = '🔒 このフォルダには配置できません。'; return fail(); }
+  const overrides = {};
+  Object.keys(vals).filter(k => /^u_\d+$/.test(k)).forEach(k => {
+    const sel = vals[k].v && vals[k].v.selected_option;
+    if (sel && sel.value !== '-') overrides[k.slice(2)] = sel.value;
+  });
+  Queue.enqueue({ act: 'save_zip', p: meta.p, j: meta.j, u: user, ts: meta.ts, ch: meta.ch, d: { folder: val('folder'), newDir, policy: val('policy') || 'rename', overrides } });
+  return ack_('受け付けました', 'ZIPのファイルを配置します。終わると、振り分け案のメッセージが「配置しました」に変わります（ファイル数によって1〜数分）。');
+}
 
-  // 要確認ファイルの振り分け先
+/** 検索の設定のモーダル：設定はキャッシュに置き（テンプレートのボタンがすぐ使う）、画面の更新はワーカーへ */
+function onScopeSubmit_(meta, vals, errors, fail, user) {
+  const project = Registry.get(meta.p);
+  const raw = ((vals.scope && vals.scope.v && vals.scope.v.selected_options) || []).map(o => o.value);
+  const web = ((vals.web && vals.web.v && vals.web.v.selected_options) || []).some(o => o.value === 'web');
+  const scope = raw.map(v => parseFolderVal_(v)).filter(Boolean);
+  if (project && scope.length) {
+    const rules = Acl.rules(project.id);
+    const denied = scope.map(s => ({ s, c: Acl.canRead(rules, user, meta.ch, s.l, s.p) })).filter(x => !x.c.ok);
+    if (denied.length) {
+      errors.scope = `🔒 「${denied.map(x => x.s.p || '（置き場全体）').join('」「')}」は選べません：${denied[0].c.reason}`;
+      Queue.enqueue({ act: 'audit', id: uid_('a'), p: meta.p, u: user, d: { action: '制限付きフォルダの検索', target: denied.map(x => x.s.p || '（置き場全体）').join('、'), result: '拒否', detail: `チャンネル ${meta.ch}（検索の設定）` } });
+      return fail();
+    }
+  }
+  CacheService.getScriptCache().put('scope_' + meta.j, JSON.stringify({ raw, web, by: user }), 21600);
+  Queue.enqueue({ act: 'scope_ui', p: meta.p, j: meta.j, u: user, ts: meta.ts, ch: meta.ch });
+  const label = project ? scopeLabel_(project, scope) : 'すべて';
+  return ack_('検索の設定を決めました', `検索するフォルダ：${label}\nWebの公開事例：${web ? '参考にする' : '参考にしない'}\n\n選択画面の表示は少しあとで更新されます。すぐにテンプレートのボタンを押しても、この設定で作ります。`);
+}
+
+/** 検索の設定（キャッシュ）をジョブに取り込む */
+function applyScopeSettings_(project, job) {
+  const raw = CacheService.getScriptCache().get('scope_' + job.id);
+  if (!raw) return;
+  const o = JSON.parse(raw);
+  job.scope = (o.raw || []).map(v => parseFolderVal_(v, job.folders)).filter(Boolean);
+  job.scopeLabel = scopeLabel_(project, job.scope);
+  job.useWebPref = !!o.web;
+}
+
+/* ───────── ワーカーが行う、モーダル送信の続き ───────── */
+/** @return {{p, j}|null} 続けて進めるジョブ */
+function runAction_(item) {
+  const project = Registry.get(item.p);
+  if (!project) return null;
+  const user = item.u;
+  const tellUser = text => { try { notify_(user, item.ch, { text }); } catch (e) { console.warn(e); } };
+
+  if (item.act === 'audit') { Audit.log(item.d.action, project, user, item.d.target, item.d.result, item.d.detail); return null; }
+  if (item.act === 'acl') return actAcl_(project, item, tellUser);
+
+  const job = Jobs.load(project, item.j);
+  if (!job) { tellUser('この依頼の情報が見つかりません。もう一度依頼してください。'); return null; }
+  switch (item.act) {
+    case 'scope_ui':
+      if (job.step !== 'await_template') return null;
+      applyScopeSettings_(project, job);
+      Jobs.save(job);
+      try { Slack.update(job.channel, item.ts, SlackUI.selection(project, job, null)); } catch (e) { console.warn(e); }
+      return null;
+    case 'save_place': case 'save_template': return actSave_(project, job, item, tellUser);
+    case 'save_zip': return actZip_(project, job, item, tellUser);
+  }
+  return null;
+}
+
+function actSave_(project, job, item, tellUser) {
+  const tpl = item.act === 'save_template';
+  const d = item.d;
+  if (job.step !== (tpl ? 'await_template_ok' : 'await_approval')) { tellUser('この操作はすでに処理済みです。'); return null; }
+  const folder = parseFolderVal_(d.folder, tpl ? job.tplFolders : job.folders);
+  const loc = folder && findLocation_(project, folder.l);
+  if (!loc) { tellUser('保存先の置き場が見つかりません（削除された可能性があります）。もう一度保存先を選んでください。'); return null; }
+  const dir = joinPath_(folder.p, d.newDir);
+  if (!tpl && !Acl.filterWritable(project, [{ l: folder.l, p: dir }], item.u, job.usedRules).length) {
+    tellUser(`🔒 「${dir || '（いちばん上の階層）'}」には保存できません。別のフォルダを選んでください。`);
+    return null;
+  }
+  const fileName = normalizeFileName_(tpl ? safeFileName_(d.name) : d.name, 'document');
+  const path = joinPath_(dir, fileName);
+  const where = `${Locations.short(loc)} › ${path}`;
+  if (tpl) {
+    if ((job.tplPaths || []).indexOf(path) >= 0) { tellUser(`同じ名前のテンプレート（${path}）がすでにあります。別の名前で、もう一度「保存先を選んでテンプレートに追加」を押してください。`); return null; }
+    job.newTemplate.name = d.name;
+    job.tplTarget = { l: loc.id, path };
+    job.step = 'save_template';
+    job.approvedTemplateBy = item.u;
+  } else {
+    job.target = { l: loc.id, path, dir };
+    job.step = 'place';
+    job.approvedBy = item.u;
+  }
+  Jobs.save(job);
+  Registry.update(project.id, p => { p.lastDir = p.lastDir || {}; p.lastDir[(tpl ? 'tpl_' : '') + loc.id] = dir; });
+  const line = tpl
+    ? `⏳ <@${item.u}> さんの承認で、テンプレートを \`${esc_(where)}\` に追加してから作成します…`
+    : `⏳ <@${item.u}> さんの承認で、\`${esc_(where)}\` に追加しています…`;
+  try { Slack.update(job.channel, item.ts, SlackUI.resolved(tpl ? job.proposalBlocks : job.resultBlocks, line)); } catch (e) { console.warn(e); }
+  return { p: project.id, j: job.id };
+}
+
+function actZip_(project, job, item, tellUser) {
+  const d = item.d;
+  if (job.step !== 'await_zip') { tellUser('この操作はすでに処理済みです。'); return null; }
+  const folder = parseFolderVal_(d.folder, job.folders);
+  const loc = folder && findLocation_(project, folder.l);
+  if (!loc) { tellUser('配置先の置き場が見つかりません。もう一度「配置先を選んで配置する」を押してください。'); return null; }
+  const base = joinPath_(folder.p, d.newDir);
+  if (!Acl.filterWritable(project, [{ l: folder.l, p: base }], item.u, []).length) { tellUser(`🔒 「${base || '（いちばん上の階層）'}」には配置できません。別のフォルダを選んでください。`); return null; }
   job.zip.items.forEach(x => {
-    const sel = vals['u_' + x.i] && vals['u_' + x.i].v && vals['u_' + x.i].v.selected_option;
-    if (x.dest !== null || !sel || sel.value === '-') return;
-    x.dest = joinPath_(sel.value === '/' ? '' : sel.value, basename_(x.path));
-    x.reason = `要確認 → <@${user}> さんが指定`;
+    const v = (d.overrides || {})[String(x.i)];
+    if (x.dest !== null || !v) return;
+    x.dest = joinPath_(v === '/' ? '' : v, basename_(x.path));
+    x.reason = `要確認 → <@${item.u}> さんが指定`;
   });
   job.zip.target = { l: folder.l, base };
-  job.zip.policy = val('policy') || 'rename';
-  job.zipApprovedBy = user;
+  job.zip.policy = d.policy || 'rename';
+  job.zipApprovedBy = item.u;
   job.step = 'zip_place';
   Jobs.save(job);
-  const loc = findLocation_(project, folder.l);
   const n = job.zip.items.filter(x => x.dest !== null).length;
-  try {
-    Slack.update(job.channel, meta.ts, SlackUI.resolved(job.zipPlanBlocks, `⏳ <@${user}> さんの承認で、\`${esc_(Locations.short(loc))} › ${esc_(base || '（いちばん上の階層）')}\` に ${n}件を配置しています…`));
-  } catch (e) { console.warn(e); }
-  Queue.enqueue({ p: project.id, j: job.id });
-  return text_('');
+  try { Slack.update(job.channel, item.ts, SlackUI.resolved(job.zipPlanBlocks, `⏳ <@${item.u}> さんの承認で、\`${esc_(Locations.short(loc))} › ${esc_(base || '（いちばん上の階層）')}\` に ${n}件を配置しています…`)); } catch (e) { console.warn(e); }
+  return { p: project.id, j: job.id };
+}
+
+function actAcl_(project, item, tellUser) {
+  const rule = item.d.rule;
+  if (!findLocation_(project, rule.l)) { tellUser('アクセス制限を保存できませんでした：置き場が見つかりません。'); return null; }
+  if (Acl.rules(project.id).some(r => r.l === rule.l && r.p === rule.p && r.id !== item.d.oldId)) {
+    tellUser(`アクセス制限を保存できませんでした：「${rule.p || '（置き場全体）'}」には、すでに制限があります。ホームタブの一覧の「編集」から変更してください。`);
+    return null;
+  }
+  Acl.upsert(project, rule, item.d.oldId);
+  Audit.log(item.d.oldId ? 'アクセス制限の変更' : 'アクセス制限の追加', project, item.u, Acl.describe(project, rule), '成功',
+    `ユーザー ${rule.users.join(' ') || 'なし'}／グループ ${rule.groups.map(g => '@' + g.handle).join(' ') || 'なし'}／チャンネル ${rule.channels.join(' ') || 'DMのみ'}${rule.write ? '／保存も制限' : ''}`);
+  refreshMenus_(item.u, item.ru);
+  tellUser(`✅ アクセス制限を保存しました：${Acl.describe(project, rule)}`);
+  return null;
 }

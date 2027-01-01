@@ -283,8 +283,8 @@ function beginZipJob_(project, req, replaceTs) {
   return job;
 }
 
-/* ───────── パイプラインのステップ ───────── */
-Object.assign(Pipeline, {
+/* ───────── パイプラインのステップ（Pipeline.step から呼ばれる。this は Pipeline） ───────── */
+const ZipSteps = {
   /* ① SlackからZIPを取得 → 展開して一時フォルダへ（時間切れなら続きから） */
   s_zip_extract(project, job) {
     const deadline = Date.now() + APP.STEP_BUDGET_MS;
@@ -357,7 +357,7 @@ Object.assign(Pipeline, {
     const unsure = job.zip.items.filter(x => x.dest === null).length;
     this.status_(job, '💬 振り分け案を作りました。下のメッセージで配置先を選んでください。', `✅ Geminiが判定：${job.zip.items.length - unsure}件を振り分け、要確認 ${unsure}件`);
     job.step = (project.sources || []).length ? 'await_zip' : 'done';
-    if (job.step === 'done') this.zipCleanup_(job);
+    if (job.step === 'done') zipCleanup_(job);
     return false;
   },
 
@@ -422,12 +422,14 @@ Object.assign(Pipeline, {
       (z.skipped.length ? `（配置しなかったファイル ${z.skipped.length}件）` : '') + '\nCHANGELOG.md に記録しました。次回から検索対象になります。';
     try { Slack.update(job.channel, job.zipPlanTs, SlackUI.resolved(job.zipPlanBlocks, line)); } catch (e) { console.warn(e); }
     this.status_(job, '✅ 配置しました。', `✅ ${z.final.length}件を配置`);
-    this.zipCleanup_(job);
+    zipCleanup_(job);
     job.step = 'done';
     return false;
   },
 
-  zipCleanup_(job) {
-    try { if (job.zip && job.zip.tempId) DriveApp.getFolderById(job.zip.tempId).setTrashed(true); } catch (e) { console.warn('zip cleanup', e.message); }
-  },
-});
+};
+
+/** 一時フォルダを片付ける */
+function zipCleanup_(job) {
+  try { if (job.zip && job.zip.tempId) DriveApp.getFolderById(job.zip.tempId).setTrashed(true); } catch (e) { console.warn('zip cleanup', e.message); }
+}

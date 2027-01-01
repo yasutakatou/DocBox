@@ -40,16 +40,28 @@ const ask = (user, channel, text) => {
   const before = slackCalls.length;
   post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'A' + (++ev), event: { type: channel[0] === 'D' ? 'message' : 'app_mention', channel_type: channel[0] === 'D' ? 'im' : 'channel', user, channel, ts: ev + '.0', text } });
   const c = slackCalls.slice(before).find(x => x.method === 'chat.postMessage' && /tpl_web/.test(x.params.blocks || ''));
-  return { call: c, blocks: JSON.parse(c.params.blocks), ts: String(c.params.ts || ev + '00') };
+  return { call: c, blocks: JSON.parse(c.params.blocks), ts: String(c.params.ts || ev + '00'), user, channel };
 };
-const scopeLabels = blocks => { const b = blocks.find(x => x.block_id === 'scope'); return b ? b.elements[0].option_groups.flatMap(g => g.options.map(o => o.text.text)) : []; };
+const findEl = (blocks, id) => blocks.flatMap(b => (b.elements || []).concat(b.accessory ? [b.accessory] : [])).find(e => e.action_id === id);
+/** 「⚙️ 変更する」→ 検索の設定モーダル */
+const openScope = (user, sel) => {
+  interact(user, { type: 'block_actions', trigger_id: 't', actions: [findEl(sel.blocks, 'scope_open')], container: { type: 'message', message_ts: '900', channel_id: sel.channel }, message: { blocks: sel.blocks } });
+  return env.lastView();
+};
+const scopeLabels = sel => { const b = openScope(sel.user, sel).blocks.find(x => x.block_id === 'scope'); return b ? b.element.option_groups.flatMap(g => g.options.map(o => o.text.text)) : []; };
+/** 検索の設定モーダルでフォルダを選んで「決定」する（レスポンスの本文を返す） */
+const setScope = (user, sel, labels) => {
+  const view = openScope(sel.user, sel); // 画面を開くのは依頼者（選択肢は依頼者に見えるもの）
+  const opts = view.blocks.find(x => x.block_id === 'scope').element.option_groups.flatMap(g => g.options).filter(o => labels.includes(o.text.text));
+  const values = { scope: { v: { type: 'multi_static_select', selected_options: opts } }, web: { v: { type: 'checkboxes', selected_options: [] } } };
+  return interact(user, { type: 'view_submission', view: Object.assign({}, view, { state: { values } }) }).body;
+};
 const loadJob = id => JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${id}'))`));
 const clickWeb = (user, sel, channel, labels) => {
-  const scope = sel.blocks.find(x => x.block_id === 'scope').elements[0];
-  const opts = scope.option_groups.flatMap(g => g.options).filter(o => labels.includes(o.text.text));
-  const btn = sel.blocks.flatMap(b => b.elements || []).find(e => e.action_id === 'tpl_web');
+  if (labels.length) assert.strictEqual(JSON.parse(setScope(sel.user, sel, labels)).response_action, 'update', '依頼者が検索の設定を決める');
+  const btn = findEl(sel.blocks, 'tpl_web');
   const before = slackCalls.length;
-  interact(user, { type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '900', channel_id: channel }, message: { blocks: sel.blocks }, response_url: 'https://hooks/r', state: { values: { scope: { scope: { selected_options: opts } } } } });
+  interact(user, { type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '900', channel_id: channel }, message: { blocks: sel.blocks }, response_url: 'https://hooks/r' });
   return { jobId: JSON.parse(btn.value).j, calls: slackCalls.slice(before) };
 };
 
@@ -79,7 +91,9 @@ step('管理者がSlack画面で制限を追加（フォルダ docs/設計・グ
   // ユーザーもグループも無いとエラー
   const bad = JSON.parse(interact('UADMIN', { type: 'view_submission', view: Object.assign({}, view, { state: { values: Object.assign({}, values, { groups: { v: { selected_options: [] } } }) } }) }).body);
   assert.ok(bad.errors.users);
-  assert.strictEqual(interact('UADMIN', { type: 'view_submission', view: Object.assign({}, view, { state: { values } }) }).body, '');
+  assert.ok(env.isAck(interact('UADMIN', { type: 'view_submission', view: Object.assign({}, view, { state: { values } }) })));
+  env.runWorker(); // 表への書き込みはワーカーで
+  assert.ok(slackCalls.some(c => c.params.channel === 'UADMIN' && /アクセス制限を保存しました/.test(c.params.text || '')), '保存したら知らせる');
   const rules = JSON.parse(run(`JSON.stringify(Acl.rules('${project.id}'))`));
   assert.deepStrictEqual(rules.map(r => [r.p, r.groups[0].handle, r.channels[0], r.write]), [['docs/設計', 'dev', 'C7', true]]);
   assert.ok(ctx.__auditRows.some(r => r[3] === 'アクセス制限の追加' && /docs\/設計/.test(r[4])));
@@ -90,14 +104,14 @@ step('管理者がSlack画面で制限を追加（フォルダ docs/設計・グ
 
 step('許可されていない人には、制限付きフォルダが選択肢に出ない', () => {
   const sel = ask('U1', 'C7', '<@UBOT> 設計をまとめて');
-  assert.ok(!scopeLabels(sel.blocks).some(l => /設計/.test(l)), scopeLabels(sel.blocks).join(','));
-  assert.ok(/表示していないフォルダがあります/.test(sel.call.params.blocks));
+  assert.ok(!scopeLabels(sel).some(l => /設計/.test(l)), scopeLabels(sel).join(','));
+  assert.ok(/選べないフォルダがあります/.test(sel.call.params.blocks));
 });
 
 step('許可された人でも、指定外のチャンネルでは出ない／指定チャンネル・DMでは🔒付きで出る', () => {
-  assert.ok(!scopeLabels(ask('U2', 'C1', '<@UBOT> 設計').blocks).some(l => /設計/.test(l)));
-  assert.ok(scopeLabels(ask('U2', 'C7', '<@UBOT> 設計').blocks).includes('🔒 docs/設計'));
-  assert.ok(scopeLabels(ask('U2', 'D2', '設計').blocks).includes('🔒 docs/設計'));
+  assert.ok(!scopeLabels(ask('U2', 'C1', '<@UBOT> 設計')).some(l => /設計/.test(l)));
+  assert.ok(scopeLabels(ask('U2', 'C7', '<@UBOT> 設計')).includes('🔒 docs/設計'));
+  assert.ok(scopeLabels(ask('U2', 'D2', '設計')).includes('🔒 docs/設計'));
 });
 
 step('「全体」で検索しても、許可されていない人の検索結果に制限付きフォルダの中身は入らない', () => {
@@ -113,13 +127,17 @@ step('「全体」で検索しても、許可されていない人の検索結�
 let allowedJob;
 step('他人の画面で制限付きフォルダを選んでも、許可のない人が押すと拒否して記録', () => {
   const sel = ask('U2', 'C7', '<@UBOT> 設計の可用性');
+  // 許可のない人は、検索の設定で制限付きフォルダを選べない
+  const bad = JSON.parse(setScope('U1', sel, ['🔒 docs/設計']));
+  assert.ok(bad.response_action === 'errors' && /選べません：権限がありません/.test(bad.errors.scope), JSON.stringify(bad));
+  // 依頼者（許可あり）が選んだあとで、許可のない人がボタンを押しても断る
   const r = clickWeb('U1', sel, 'C7', ['🔒 docs/設計']);
   const msg = r.calls.find(c => c.method === 'response_url');
   assert.ok(msg && /検索できません：権限がありません/.test(msg.params.text), JSON.stringify(r.calls.map(c => c.method)));
   assert.strictEqual(loadJob(r.jobId).step, 'await_template', '先に進まない');
   assert.ok(ctx.__auditRows.some(x => x[3] === '制限付きフォルダの検索' && x[5] === '拒否' && x[1] === 'U1'));
   // 許可された本人が押せば進む
-  const ok = clickWeb('U2', sel, 'C7', ['🔒 docs/設計']);
+  const ok = clickWeb('U2', sel, 'C7', []);
   env.runWorker();
   const j = loadJob(ok.jobId);
   assert.ok(j.context.some(c => /secret\.md/.test(c.path)), '制限付きフォルダの中身を使える');
@@ -137,13 +155,13 @@ step('制限付きフォルダの内容を使った文書は、同じ制限の�
   assert.strictEqual(j.step, 'await_approval', j.lastError);
   const btn = j.resultBlocks.flatMap(b => b.elements || []).find(e => e.action_id === 'place_open');
   interact('U2', { type: 'block_actions', trigger_id: 't', actions: [btn], container: { type: 'message', message_ts: j.resultTs, channel_id: 'C7' }, message: { blocks: j.resultBlocks } });
-  const view = JSON.parse(lastCall('views.open').params.view);
+  const view = env.lastView();
   const labels = view.blocks.find(b => b.block_id === 'folder').element.option_groups.flatMap(g => g.options.map(o => o.text.text));
   assert.deepStrictEqual(labels, ['🔒 docs/設計'], labels.join(','));
   // 許可のない人は保存先を開けない
   const before = slackCalls.length;
   interact('U1', { type: 'block_actions', trigger_id: 't', actions: [btn], container: { type: 'message', message_ts: j.resultTs, channel_id: 'C7' }, message: { blocks: j.resultBlocks }, response_url: 'https://hooks/z' });
-  assert.ok(slackCalls.slice(before).some(c => c.method === 'response_url' && /保存できるフォルダがありません/.test(c.params.text)));
+  assert.ok(slackCalls.slice(before).some(c => c.method === 'views.update' && /保存できるフォルダがありません/.test(c.params.view)), 'モーダルの中で知らせる');
 });
 
 step('管理者（ADMIN_USER_IDS）はどこでも使える', () => {

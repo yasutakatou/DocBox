@@ -154,7 +154,7 @@ const Templates = {
   writeSamples(project) {
     const idx = ProjectIndex.refresh(project);
     const exists = (idx.templates && idx.templates.paths) || [];
-    const files = SAMPLE_TEMPLATES.filter(f => exists.indexOf(f.path) < 0);
+    const files = sampleTemplates_().filter(f => exists.indexOf(f.path) < 0);
     if (files.length) createAdapter_(project, project.templateStore).writeFiles(files, '[docbot] サンプルテンプレートを追加');
     ProjectIndex.invalidate(project.id);
     return files.length;
@@ -241,7 +241,9 @@ function normText_(s) { return String(s || '').toLowerCase().replace(/[\s\u3000�
 function bigrams_(s) { const out = []; for (let i = 0; i < s.length - 1; i++) out.push(s.slice(i, i + 2)); return out; }
 
 /* ───────── サンプル ───────── */
-const SAMPLE_TEMPLATES = [
+/** サンプルテンプレート（関数にしておき、他のファイルの定義は実行時に読む。ファイルの読み込み順に左右されないように） */
+function sampleTemplates_() {
+  return [
   {
     path: '_folders.md',
     content: '# ZIPの振り分け先のフォルダ構成\n\nDocBotはZIPを受け取ると、Geminiが下のフォルダ構成のどこに置くかを判定します。フォルダ名の後ろの「# 説明」も判定に使います。\n\n```\n' + DEFAULT_FOLDER_TREE + '\n```\n\n## 振り分けのルール\n\n<!-- この見出しの下に書いた文章は、そのままGeminiに伝わります。例：\n- 見積書・契約書は 01_docs/requirements に置く\n- 画面キャプチャは 03_tests/results に置く\n-->\n',
@@ -390,4 +392,5 @@ aliases: 基本設計, 外部設計, 外部設計書
 - 権限ごとの画面・操作の違いが書かれているか
 `,
   },
-];
+  ];
+}

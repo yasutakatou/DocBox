@@ -3,7 +3,8 @@
  * ドキュメント生成の状態機械。Pipeline.step() が1ステップ進め、「続きがあるか」を返す。
  *
  *  [select：一覧のキャッシュが無いときだけ] → await_template（テンプレートと検索フォルダを選ぶ）
- *  → plan → retrieve（選んだフォルダだけを検索）
+ *  → plan → pick（依頼文で指定されたファイル＋Geminiがファイル名の一覧から選んだ資料。15_References.gs）
+ *  → retrieve（選んだ資料を先に読み、選んだフォルダをキーワードで検索）
  *     ├ テンプレートあり：[research_notes：Web参考ありのとき] → outline
  *     └ テンプレートなし：research_template（Web事例から特徴を抜き出したテンプレート案）
  *                       → await_template_ok（追加してよいか・保存先フォルダ）→ [save_template] → outline
@@ -12,7 +13,7 @@
 
 const Pipeline = {
   step(project, job) {
-    const fn = this['s_' + job.step];
+    const fn = this['s_' + job.step] || RefSteps['s_' + job.step] || ZipSteps['s_' + job.step]; // 資料選びは 15_References.gs、ZIPは 13_Zip.gs
     if (!fn) return false; // await_* / done / cancelled / failed
     return fn.call(this, project, job);
   },
@@ -30,6 +31,7 @@ const Pipeline = {
   s_select(project, job) {
     const idx = ProjectIndex.refresh(project);
     job.candidates = Templates.rank((idx.templates && idx.templates.items) || [], job.request).map(t => t.id);
+    job.tplItems = tplItemsOf_(idx);
     const vis = Acl.visibleFolders(project, ProjectIndex.folderList(project, idx, 'sources'), job.user, job.channel);
     job.folders = vis.folders;
     job.hiddenFolders = vis.hidden;
@@ -62,8 +64,8 @@ const Pipeline = {
     plan.new_template = plan.new_template || {};
     plan.new_template.name = plan.new_template.name || plan.document_title;
     job.plan = plan;
-    this.status_(job, '🔎 ソース置き場を検索しています…', `✅ 依頼を整理：「${plan.document_title}」`);
-    job.step = 'retrieve';
+    this.status_(job, '🔎 読む資料を選んでいます…', `✅ 依頼を整理：「${plan.document_title}」`);
+    job.step = 'pick';
     return true;
   },
 
@@ -93,18 +95,30 @@ const Pipeline = {
     // 同じURLの重複と、テンプレート置き場のファイルを除く
     const idx = ProjectIndex.cached(project);
     const tplUrls = idx && idx.templates ? idx.templates.items.map(t => t.url).filter(Boolean) : [];
+    // 先に選んだ資料（依頼文で指定・Geminiが選択）を読む。キーワード検索で同じものが出ても重ねない
+    const picked = readPickedFiles_(project, job);
     const seen = {};
-    const uniq = all.filter(d => { const k = d.url || d.path; if (seen[k] || tplUrls.indexOf(d.url) >= 0) return false; seen[k] = true; return true; });
+    picked.forEach(d => { seen[d.lid + '|' + d.rel] = true; if (d.url) seen[d.url] = true; });
+    const uniq = all.filter(d => {
+      const k = d.url || d.path;
+      if (seen[k] || (d.lid && seen[d.lid + '|' + d.rel]) || tplUrls.indexOf(d.url) >= 0) return false;
+      seen[k] = true;
+      return true;
+    });
 
+    // Geminiに渡す量の枠：指定されたファイル（長めに、合計4万文字まで）→ Geminiが選んだ資料 → キーワード検索の結果
     let used = 0;
     job.context = [];
-    rankDocs_(uniq, kws, 14).forEach(h => {
-      if (used >= APP.SOURCE_CHAR_BUDGET) return;
-      const text = h.text.slice(0, APP.SOURCE_CHAR_BUDGET - used);
+    const push = (h, cap, limit) => {
+      if (used >= limit) return;
+      const text = snippet_(h.text, kws, cap).slice(0, limit - used);
       used += text.length;
-      job.context.push({ path: h.path, url: h.url || '', text, lid: h.lid, rel: h.rel });
-    });
-    job.searchWarnings = warnings;
+      job.context.push({ path: h.path, url: h.url || '', text, lid: h.lid, rel: h.rel, why: h.why || '' });
+    };
+    picked.filter(h => h.why === '依頼文で指定').forEach(h => push(h, REF_LIMITS.PINNED_CHAR_CAP, 40000));
+    picked.filter(h => h.why !== '依頼文で指定').forEach(h => push(h, APP.PER_DOC_CHAR_CAP, APP.SOURCE_CHAR_BUDGET));
+    rankDocs_(uniq, kws, 14).forEach(h => push(h, APP.PER_DOC_CHAR_CAP, APP.SOURCE_CHAR_BUDGET));
+    job.searchWarnings = warnings.concat(job.pickWarnings || []);
 
     // 制限付きフォルダの内容を使ったか（使った場合、保存先は同じ制限のフォルダの中に限る）
     const rules = Acl.rules(project.id);
@@ -297,7 +311,15 @@ ${job.tpl.checklist || '（なし）'}
       '> 「【要確認】」の箇所は人が確認・追記してください。',
     ].join('\n');
     const refs = [];
-    if (job.context && job.context.length) refs.push('## 参照した資料', '', ...job.context.map(c => (c.url ? `- [${c.path}](${c.url})` : `- ${c.path}`)), '');
+    if (job.context && job.context.length) {
+      refs.push('## 参照した資料', '', ...job.context.map(c => (c.url ? `- [${c.path}](${c.url})` : `- ${c.path}`) + (c.why ? `（${c.why}）` : '')), '');
+    }
+    if ((job.refMisses || []).length || (job.refBlocked || []).length) {
+      refs.push('## 読めなかった指定', '');
+      (job.refMisses || []).forEach(x => refs.push(`- ${x}：ソース置き場に見つかりませんでした`));
+      (job.refBlocked || []).forEach(x => refs.push(`- ${x}：アクセス制限のため読めませんでした`));
+      refs.push('');
+    }
     if (job.webRefs && job.webRefs.length) refs.push('## 参考にしたWebページ', '', ...job.webRefs.map(r => `- [${r.title}](${r.url})`), '');
     const markdown = [`# ${job.plan.document_title}`, '', meta, '', job.written.join('\n\n'), '', '---', '', refs.join('\n')].join('\n');
 

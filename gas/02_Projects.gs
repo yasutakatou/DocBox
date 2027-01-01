@@ -144,6 +144,19 @@ function createAdapter_(project, loc) {
 /** フォルダ選択肢の短いキー（Slackの選択肢の値は150文字までのため） */
 function folderKey_(lid, path) { return md5Hex_(lid + '|' + path, 10); }
 
+/**
+ * フォルダの選択肢の値。「置き場ID|パス」にしておくと、モーダルの送信時にジョブを読まずに済む（3秒制限対策）。
+ * 150文字を超える長いパスだけは短いキー（k:…）にして、ワーカーでジョブのフォルダ一覧から引く。
+ */
+function folderVal_(f) { const v = f.l + '|' + f.p; return v.length <= 150 ? v : 'k:' + (f.k || folderKey_(f.l, f.p)); }
+function parseFolderVal_(v, folders) {
+  v = String(v || '');
+  if (!v) return null;
+  if (v.indexOf('k:') === 0) { const f = (folders || []).filter(x => x.k === v.slice(2))[0]; return f ? { l: f.l, p: f.p } : null; }
+  const i = v.indexOf('|');
+  return i < 0 ? null : { l: v.slice(0, i), p: v.slice(i + 1) };
+}
+
 /** 新しいフォルダ名の検査。正しければ正規化したパス、空なら ''、不正なら例外 */
 function normalizeNewDir_(input) {
   const s = trimSlashes_(String(input || '').trim().replace(/\\/g, '/'));

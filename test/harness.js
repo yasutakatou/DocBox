@@ -19,7 +19,8 @@ function mkBlob(data, mime, name) {
   return b;
 }
 
-function makeEnv(gasDir) {
+function makeEnv(gasDir, opts) {
+  opts = opts || {};
   const props = { script: {}, user: {} };
   const propStore = (o) => ({
     getProperty: k => (k in o ? o[k] : null), setProperty: (k, v) => { o[k] = String(v); },
@@ -69,7 +70,7 @@ function makeEnv(gasDir) {
   }
   const rootId = newId(); drive.items[rootId] = { kind: 'folder', name: 'MyDrive', parent: null };
   const DriveApp = {
-    getFolderById: id => folderObj(id), getFileById: id => fileObj(id),
+    getFolderById: id => { ctx.__ops++; return folderObj(id); }, getFileById: id => { ctx.__ops++; return fileObj(id); },
     createFolder: name => folderObj(rootId).createFolder(name),
     searchFiles: q => {
       const term = (q.match(/fullText contains '(.*)' and/) || [])[1].replace(/\\'/g, "'");
@@ -147,23 +148,28 @@ function makeEnv(gasDir) {
         if (name === 'DocBot_監査ログ') ctx.__auditRows = ss._sheets[0].data;
         return ss;
       },
-      openById: id => { const ss = ctx.__sheets[id]; if (!ss || ctx.__brokenSheets.includes(id)) throw new Error('Spreadsheet not found: ' + id); return ss; },
+      openById: id => { ctx.__ops++; const ss = ctx.__sheets[id]; if (!ss || ctx.__brokenSheets.includes(id)) throw new Error('Spreadsheet not found: ' + id); return ss; },
       newDataValidation: () => { const v = { requireValueInList: () => v, setAllowInvalid: () => v, build: () => ({}) }; return v; },
     },
-    __brokenSheets: [],
+    __brokenSheets: [], __ops: 0, // __ops: Drive・スプレッドシートを開いた回数（モーダル送信が軽いかの確認用）
     __sheets: {}, __auditRows: [],
   };
   ctx.__fetch = (url) => ({ getResponseCode: () => 200, getContentText: () => '{}', getAllHeaders: () => ({}), getBlob: () => mkBlob('') });
   vm.createContext(ctx);
-  const files = fs.readdirSync(gasDir).filter(f => f.endsWith('.gs')).sort();
-  const src = files.map(f => fs.readFileSync(path.join(gasDir, f), 'utf8')).join('\n;\n');
-  vm.runInContext(src, ctx, { filename: 'gas-all.js' });
+  // GASと同じく、ファイルを1つずつ別々のスクリプトとして順に読み込む（opts.order で順番を変えられる）
+  let files = fs.readdirSync(gasDir).filter(f => f.endsWith('.gs')).sort();
+  if (opts.order) files = opts.order(files);
+  files.forEach(f => vm.runInContext(fs.readFileSync(path.join(gasDir, f), 'utf8'), ctx, { filename: f }));
 
   // Slack API とアップロードを記録だけする
   ctx.__slack = (method, params) => {
     const flat = {};
     Object.keys(params || {}).forEach(k => { const v = params[k]; if (v === undefined || v === null || v === '') return; flat[k] = typeof v === 'object' && method !== 'response_url' ? JSON.stringify(v) : v; });
-    slackCalls.push({ method, params: method === 'response_url' ? JSON.parse(JSON.stringify(params)) : flat });
+    slackCalls.push({ method, params: method === 'response_url' ? JSON.parse(JSON.stringify(params)) : flat, ops: ctx.__ops });
+    // Slackに送る画面はすべて Block Kit の決まりに合っているか確かめる（違反は想定外のエラーとして記録）
+    const surface = /^views\.(open|update)$/.test(method) ? 'modal' : method === 'views.publish' ? 'home' : 'message';
+    const blocks = params && (params.view ? params.view.blocks : params.blocks);
+    if (Array.isArray(blocks)) checkBlocks(blocks, surface).forEach(e => ctx.__errors.push(`Block Kit 違反（${method}）: ${e}`));
     if (method === 'chat.postMessage') return { ok: true, ts: String(++tsSeq), channel: params.channel };
     if (method === 'files.getUploadURLExternal') return { ok: true, upload_url: 'https://files.slack.com/up', file_id: 'F1' };
     if (method === 'auth.test') return { ok: true, user_id: 'UBOT', team: 'T', user: 'docbot' };
@@ -179,6 +185,10 @@ function makeEnv(gasDir) {
     folder: (name, parentId) => folderObj(parentId || rootId).createFolder(name),
     file: (folderId, name, content) => folderObj(folderId).createFile(name, content, name.endsWith('.md') ? 'text/markdown' : 'text/plain'),
     mkBlob, textOf,
+    /** いちばん新しいモーダル（「読み込んでいます…」で開いてから差し替えたものも含む） */
+    lastView: () => { const c = slackCalls.filter(c => c.method === 'views.open' || c.method === 'views.update').slice(-1)[0]; return c ? JSON.parse(c.params.view) : null; },
+    /** モーダル送信の応答が「受け付けました」か */
+    isAck: res => { try { const b = JSON.parse(res.body); return b.response_action === 'update'; } catch (e) { return false; } },
     findPath: (folderId, p) => {
       let cur = folderId;
       for (const seg of p.split('/')) {
@@ -209,11 +219,23 @@ function checkBlocks(blocks, surface) {
   };
   blocks.forEach((b, i) => {
     const w = `#${i}(${b.type})`;
+    // メッセージでは、複数選択・チェックボックス・ラジオボタンを使わない（Slackが invalid_blocks で受け付けないことがある）
+    if (surface === 'message') {
+      (b.elements || []).concat(b.accessory ? [b.accessory] : []).concat(b.element ? [b.element] : [])
+        .filter(e => /^(multi_|checkboxes$|radio_buttons$)/.test(e.type || ''))
+        .forEach(e => errs.push(`${w} not allowed in messages: ${e.type}`));
+      if (b.type === 'input') errs.push(`${w} input block in a message`);
+    }
     if (b.text) txt(b.text, 3000, w);
     if (b.type === 'header') txt(b.text, 150, w);
-    if (b.accessory) checkEl(b.accessory, w);
+    if (b.accessory) {
+      checkEl(b.accessory, w);
+      if (b.type !== 'section') errs.push(`${w} accessory is only for section`);
+    }
     if (b.type === 'actions') {
       if (b.elements.length > 25) errs.push(w + ' too many elements');
+      // 複数選択メニュー（multi_*）は actions ブロックでは使えない（section の accessory か input だけ）
+      b.elements.filter(e => /^multi_/.test(e.type)).forEach(e => errs.push(`${w} unsupported element in actions: ${e.type}`));
       const ids = b.elements.map(e => e.action_id);
       if (new Set(ids).size !== ids.length) errs.push(`${w} duplicate action_id ${ids}`);
       b.elements.forEach(e => checkEl(e, w));

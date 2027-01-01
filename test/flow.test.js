@@ -47,6 +47,12 @@ const formVals = (view, vals) => {
   });
   return values;
 };
+/** 「⚙️ 変更する」→ 検索の設定モーダルを開く */
+const openScope = (blocks, user, channel) => {
+  interact({ type: 'block_actions', trigger_id: 'ts', user: { id: user || 'U1' }, actions: [findEl(blocks, 'scope_open').e], container: { type: 'message', message_ts: '2000', channel_id: channel || 'C1' }, message: { blocks } });
+  return env.lastView();
+};
+const modalFolderLabels = view => view.blocks.find(b => b.block_id === 'scope').element.option_groups[0].options.map(o => o.text.text);
 const submit = (view, vals) => interact({ type: 'view_submission', view: Object.assign({}, view, { state: { values: formVals(view, vals) } }) });
 
 // Driveに資料とテンプレート置き場を用意
@@ -61,7 +67,7 @@ const tplStore = env.folder('templates');
 let project;
 step('案件登録モーダル：不正URLはその欄にエラー', () => {
   run(`onManage_({trigger_id:'t', user:{id:'U1'}, response_url:null}, 'proj_new', {}, 'U1')`);
-  const view = viewOf(lastCall('views.open'));
+  const view = env.lastView();
   assert.deepStrictEqual(checkBlocks(view.blocks, 'modal'), []);
   const res = submit(view, { name: 'テスト案件', src_url: 'https://example.com/x', tpl_url: 'https://drive.google.com/drive/folders/' + tplStore.getId(), src_auth: '' });
   const body = JSON.parse(res.body);
@@ -70,11 +76,11 @@ step('案件登録モーダル：不正URLはその欄にエラー', () => {
 });
 
 step('案件登録：Driveのソース置き場とテンプレート置き場を登録し、接続確認', () => {
-  const view = viewOf(lastCall('views.open'));
+  const view = env.lastView();
   const res = submit(view, { name: 'テスト案件', src_url: 'https://drive.google.com/drive/folders/' + src.getId(), tpl_url: 'https://drive.google.com/drive/folders/' + tplStore.getId(), tpl_auth: 'abc' });
   assert.ok(JSON.parse(res.body).errors.tpl_auth, 'Driveに認証情報を入れたらエラー');
   const res2 = submit(view, { name: 'テスト案件', src_url: 'https://drive.google.com/drive/folders/' + src.getId(), tpl_url: 'https://drive.google.com/drive/folders/' + tplStore.getId() });
-  assert.strictEqual(res2.body, '');
+  assert.ok(env.isAck(res2), '「受け付けました」の画面に切り替える');
   env.runWorker();
   project = JSON.parse(run(`JSON.stringify(Registry.list()[0])`));
   assert.strictEqual(project.sources[0].status, 'ok', JSON.stringify(project.sources[0]));
@@ -111,19 +117,27 @@ step('依頼 → テンプレート選択画面（候補と検索フォルダ）
   assert.deepStrictEqual(checkBlocks(selBlocks, 'message'), []);
   const picks = selBlocks.filter(b => b.type === 'actions').flatMap(b => b.elements).filter(e => /^tpl_pick_/.test(e.action_id)).map(e => e.text.text);
   assert.deepStrictEqual(picks.slice(0, 2), ['要件定義書', '非機能要件定義書']);
-  const scope = findEl(selBlocks, 'scope').e;
-  const labels = scope.option_groups[0].options.map(o => o.text.text);
+  assert.ok(/検索するフォルダ：すべて/.test(JSON.stringify(selBlocks)), '今の検索の設定を表示');
+  const view = openScope(selBlocks);
+  assert.deepStrictEqual(checkBlocks(view.blocks, 'modal'), []);
+  const labels = modalFolderLabels(view);
   assert.deepStrictEqual(labels, ['（全体）', 'docs', 'docs/設計', 'src'], labels.join(','));
-  assert.ok(!JSON.stringify(selBlocks).includes('新しいフォルダ'), '検索時は新規フォルダを指定できない');
+  assert.ok(!view.blocks.some(b => b.block_id === 'newdir'), '検索時は新規フォルダを指定できない');
   job1 = JSON.parse(findEl(selBlocks, 'tpl_pick_1').e.value).j;
 });
 
 step('非機能要件定義書を選び、検索フォルダ docs に限定して生成', () => {
-  const scope = findEl(selBlocks, 'scope').e;
-  const docsOpt = scope.option_groups[0].options.find(o => o.text.text === 'docs');
+  // 検索の設定：フォルダ docs、Webの公開事例も参考にする
+  const view = openScope(selBlocks);
+  const docsOpt = view.blocks.find(b => b.block_id === 'scope').element.option_groups[0].options.find(o => o.text.text === 'docs');
+  const webOpt = view.blocks.find(b => b.block_id === 'web').element.options[0];
+  assert.ok(env.isAck(submit(view, { scope: { type: 'multi_static_select', selected_options: [docsOpt] }, web: { type: 'checkboxes', selected_options: [webOpt] } })));
+  env.runWorker(); // 選択画面の表示の更新はワーカーで
+  const upd = lastCall('chat.update', c => c.params.ts === '2000');
+  assert.ok(/検索するフォルダ：src\/docs/.test(upd.params.blocks) && /Webの公開事例：参考にする/.test(upd.params.blocks), '選択画面に設定が反映');
+  selBlocks = blocksOf(upd);
   const btn = findEl(selBlocks, 'tpl_pick_1').e;
-  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '2000', channel_id: 'C1' }, message: { blocks: selBlocks }, response_url: 'https://hooks/y',
-    state: { values: { scope: { scope: { selected_options: [docsOpt] } }, opt: { opt_web: { selected_options: [{ value: 'web' }] } } } } });
+  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '2000', channel_id: 'C1' }, message: { blocks: selBlocks }, response_url: 'https://hooks/y' });
   env.runWorker();
   const pj = JSON.parse(run(`JSON.stringify(Registry.list()[0])`));
   const job = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job1}'))`));
@@ -146,7 +160,7 @@ step('保存先モーダル：既存フォルダを選び、新しいフォル�
   const resultBlocks = job.resultBlocks;
   const btn = findEl(resultBlocks, 'place_open').e;
   interact({ type: 'block_actions', trigger_id: 'tt', actions: [btn], container: { type: 'message', message_ts: job.resultTs, channel_id: 'C1' }, message: { blocks: resultBlocks } });
-  const view = viewOf(lastCall('views.open'));
+  const view = env.lastView();
   assert.deepStrictEqual(checkBlocks(view.blocks, 'modal'), []);
   const sel = view.blocks.find(b => b.block_id === 'folder').element;
   const docsKey = sel.option_groups[0].options.find(o => o.text.text === 'docs').value;
@@ -155,7 +169,7 @@ step('保存先モーダル：既存フォルダを選び、新しいフォル�
   const bad = JSON.parse(submit(view, { folder: { type: 'static_select', selected_option: { value: docsKey } }, newdir: '../x', fname: 'a.md' }).body);
   assert.ok(bad.errors.newdir);
   const ok = submit(view, { folder: { type: 'static_select', selected_option: { value: docsKey } }, newdir: '設計書/2026', fname: '非機能要件' });
-  assert.strictEqual(ok.body, '');
+  assert.ok(env.isAck(ok));
   env.runWorker();
   const placed = env.findPath(src.getId(), 'docs/設計書/2026/非機能要件.md');
   assert.ok(placed, '選んだフォルダの中に新しいフォルダを作って保存');
@@ -172,8 +186,8 @@ step('配置した生成物が次回の検索対象になり、新しいフォ�
   const c = slackCalls.slice(before).find(x => x.method === 'chat.postMessage' || x.method === 'chat.update');
   // キャッシュは配置で無効化されるため、ワーカーが選択画面を出す
   env.runWorker();
-  const sel = slackCalls.slice(before).filter(x => /scope/.test(x.params.blocks || '')).slice(-1)[0];
-  const labels = findEl(blocksOf(sel), 'scope').e.option_groups[0].options.map(o => o.text.text);
+  const sel = slackCalls.slice(before).filter(x => /scope_open/.test(x.params.blocks || '')).slice(-1)[0];
+  const labels = modalFolderLabels(openScope(blocksOf(sel), 'U1', 'D1'));
   assert.ok(labels.includes('docs/設計書/2026'), labels.join(','));
   const hits = JSON.parse(run(`JSON.stringify(createAdapter_(Registry.list()[0], Registry.list()[0].sources[0]).search(['可用性'], {within:['docs/設計書']}).map(h=>h.path))`));
   assert.deepStrictEqual(hits, ['docs/設計書/2026/非機能要件.md']);
@@ -205,14 +219,18 @@ step('テンプレートの保存先：フォルダを選び、新しいフォ�
   const job = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job2}'))`));
   const btn = findEl(job.proposalBlocks, 'tpl_save').e;
   interact({ type: 'block_actions', trigger_id: 'tt2', actions: [btn], container: { type: 'message', message_ts: job.proposalTs, channel_id: 'C1' }, message: { blocks: job.proposalBlocks } });
-  const view = viewOf(lastCall('views.open'));
+  const view = env.lastView();
   assert.deepStrictEqual(checkBlocks(view.blocks, 'modal'), []);
   const sel = view.blocks.find(b => b.block_id === 'folder').element;
   const rootKey = sel.option_groups[0].options[0].value;
   // 同名チェック
-  const dup = JSON.parse(submit(view, { folder: { type: 'static_select', selected_option: { value: rootKey } }, fname: '要件定義書' }).body);
-  assert.ok(dup.errors.fname, '同じ名前のテンプレート');
-  assert.strictEqual(submit(view, { folder: { type: 'static_select', selected_option: { value: rootKey } }, newdir: '設計', fname: 'API設計書' }).body, '');
+  // 同じ名前のテンプレートがあると、ワーカーが知らせて、選び直せる状態のままにする
+  const mark = slackCalls.length;
+  assert.ok(env.isAck(submit(view, { folder: { type: 'static_select', selected_option: { value: rootKey } }, fname: '要件定義書' })));
+  env.runWorker();
+  assert.ok(slackCalls.slice(mark).some(c => /同じ名前のテンプレート/.test(c.params.text || '')), '同じ名前のテンプレート');
+  assert.strictEqual(JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job2}'))`)).step, 'await_template_ok');
+  assert.ok(env.isAck(submit(view, { folder: { type: 'static_select', selected_option: { value: rootKey } }, newdir: '設計', fname: 'API設計書' })));
   env.runWorker();
   const saved = env.findPath(tplStore.getId(), '設計/API設計書.md');
   assert.ok(saved);
@@ -233,7 +251,7 @@ step('次回は追加したテンプレートが候補に出る', () => {
   assert.strictEqual(items[0], 'API設計書');
 });
 
-step('複数案件：どの案件か確認 → 選ぶと同じメッセージが選択画面になる', () => {
+step('複数案件：どの案件か確認 → 選ぶと確認を消して、選択画面を新しく出す', () => {
   run(`Registry.create({name:'別案件', sources:[], templateStore:null, channels:['C9']})`);
   const before = slackCalls.length;
   post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'E4', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '444.4', text: '<@UBOT> 設計書を作って' } });
@@ -241,10 +259,14 @@ step('複数案件：どの案件か確認 → 選ぶと同じメッセージが
   const blocks = blocksOf(pick);
   assert.deepStrictEqual(checkBlocks(blocks, 'message'), []);
   const btn = findEl(blocks, 'proj_pick_1').e;
-  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '5000', channel_id: 'C1' }, message: { blocks } });
+  const mid = slackCalls.length;
+  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '5000', channel_id: 'C1', is_ephemeral: true }, message: { blocks }, response_url: 'https://hooks/pick' });
   env.runWorker();
-  const upd = slackCalls.slice(before).filter(x => x.method === 'chat.update' && x.params.ts === '5000').slice(-1)[0];
-  assert.ok(/テンプレート置き場が未設定/.test(upd.params.blocks), upd.params.blocks);
+  const after = slackCalls.slice(mid);
+  assert.ok(after.some(x => x.method === 'response_url' && x.params.delete_original), '確認メッセージを消す');
+  const posted = after.filter(x => x.method === 'chat.postMessage')[0];
+  assert.ok(posted && posted.params.thread_ts === '444.4', '新しいメッセージとして、元のスレッドに出す');
+  assert.ok(after.some(x => /chat\.(postMessage|update)/.test(x.method) && /テンプレート置き場が未設定/.test(x.params.blocks || '')), '選択画面になる');
   // 名前を含めれば確認なし／チャンネル指定でも確認なし
   assert.strictEqual(JSON.parse(run(`JSON.stringify(resolveProjects_('別案件の設計書', 'C1').map(p=>p.name))`))[0], '別案件');
   assert.strictEqual(JSON.parse(run(`JSON.stringify(resolveProjects_('設計書', 'C9').map(p=>p.name))`))[0], '別案件');
@@ -284,7 +306,7 @@ step('置き場の削除とURL判定', () => {
 });
 
 step('サンプルテンプレートがすべて正しく読める', () => {
-  const r = JSON.parse(run(`JSON.stringify(SAMPLE_TEMPLATES.filter(f=>!/^_/.test(f.path)).map(f=>{const t=Templates.parse(f.content);return {n:t.name,c:t.chapters.length,f:!!t.features,k:!!t.checklist,a:t.aliases.length}}))`));
+  const r = JSON.parse(run(`JSON.stringify(sampleTemplates_().filter(f=>!/^_/.test(f.path)).map(f=>{const t=Templates.parse(f.content);return {n:t.name,c:t.chapters.length,f:!!t.features,k:!!t.checklist,a:t.aliases.length}}))`));
   r.forEach(t => { assert.ok(t.n && t.c >= 7 && t.f && t.k && t.a >= 2, JSON.stringify(t)); });
   // 章構成が無い（## 見出しだけの）古い形式も読める
   const old = JSON.parse(run(`JSON.stringify(Templates.parse('# 議事録\\n## 日時\\nいつ\\n## 決定事項\\nなに'))`));

@@ -69,7 +69,7 @@ const AclStore = {
     const ss = this.book_();
     return ss.getSheetByName('アクセス制限') || ss.getSheets()[0];
   },
-  url() { try { return this.sheetId_() ? this.book_().getUrl() : ''; } catch (e) { return ''; } },
+  url() { const id = this.sheetId_(); return id ? `https://docs.google.com/spreadsheets/d/${id}/edit` : ''; },
 
   /** 以前の保存場所（ACL_<案件ID>）のルールを表に移す */
   migrateLegacy_(sh) {

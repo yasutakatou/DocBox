@@ -61,7 +61,7 @@ const SlackUI = {
       const opts = [];
       for (const f of mine) {
         if (total >= APP.MAX_SELECT_OPTIONS) break;
-        opts.push(this.option((f.r ? '🔒 ' : '') + (f.p ? this.pathLabel_(f.p) : rootLabel), f.k));
+        opts.push(this.option((f.r ? '🔒 ' : '') + (f.p ? this.pathLabel_(f.p) : rootLabel), folderVal_(f)));
         total++;
       }
       if (opts.length) groups.push({ label: { type: 'plain_text', text: Locations.short(l).slice(0, 75) }, options: opts });
@@ -248,8 +248,9 @@ const SlackUI = {
     const folders = (tpl ? job.tplFolders : job.folders) || [];
     const groups = this.folderGroups_(folders, locs, '（いちばん上の階層）');
     const initialKey = tpl ? job.tplDefaultKey : job.placeDefaultKey;
+    const initialF = folders.filter(f => f.k === initialKey)[0];
     let initial = null;
-    groups.forEach(g => g.options.forEach(o => { if (!initial && o.value === initialKey) initial = o; }));
+    groups.forEach(g => g.options.forEach(o => { if (!initial && initialF && o.value === folderVal_(initialF)) initial = o; }));
     initial = initial || (groups[0] && groups[0].options[0]);
 
     const blocks = [
@@ -292,7 +293,7 @@ const SlackUI = {
 
   /** テンプレート選択画面（検索するフォルダも選べる） */
   selection(project, job, index) {
-    const items = (index.templates && index.templates.items) || [];
+    const items = (index && index.templates && index.templates.items) || job.tplItems || [];
     const byId = {};
     items.forEach(t => { byId[t.id] = t; });
     const cands = (job.candidates || []).map(id => byId[id]).filter(Boolean).slice(0, 3);
@@ -319,24 +320,15 @@ const SlackUI = {
       }]));
     }
 
-    // 検索するフォルダ（新しいフォルダは指定できない）
-    const groups = this.folderGroups_(job.folders || [], project.sources || [], '（全体）');
-    if (groups.length) {
-      blocks.push(this.section('*検索するフォルダ*　選ばなければ、すべてのソース置き場の全体を検索します'));
-      blocks.push(this.actions([{
-        type: 'multi_static_select', action_id: 'scope', placeholder: { type: 'plain_text', text: 'すべて（全体を検索）' }, option_groups: groups,
-      }], 'scope'));
-    } else {
-      blocks.push(this.context('ソース置き場が未登録のため、Webの事例とテンプレートだけで作成します。'));
-    }
-    if (job.hiddenFolders) blocks.push(this.context('🔒 アクセス制限のため、ここには表示していないフォルダがあります。検索するにはBotとのDMか、許可されたチャンネルで依頼してください。'));
+    // 検索の設定（フォルダ・Web参考）はボタンから開くモーダルで選ぶ。
+    // メッセージの中では複数選択やチェックボックスを使わない（Slackが受け付けない場合があるため）
+    const settings = this.section(`*検索の設定*\n検索するフォルダ：${esc_(job.scopeLabel || 'すべて')}` +
+      (items.length ? `\nWebの公開事例：${job.useWebPref ? '参考にする' : '参考にしない'}` : ''), this.btn('⚙️ 変更する', 'scope_open', v({})));
+    settings.block_id = 'settings';
+    blocks.push(settings);
+    if (!(project.sources || []).length) blocks.push(this.context('ソース置き場が未登録のため、Webの事例とテンプレートだけで作成します。'));
+    if (job.hiddenFolders) blocks.push(this.context('🔒 アクセス制限のため、選べないフォルダがあります。検索するにはBotとのDMか、許可されたチャンネルで依頼してください。'));
 
-    if (items.length) {
-      blocks.push(this.actions([{
-        type: 'checkboxes', action_id: 'opt_web',
-        options: [{ text: { type: 'mrkdwn', text: '*Webの公開事例も参考にする*' }, description: { type: 'mrkdwn', text: 'テンプレートで作るときも、業界標準や公開事例を調べて反映します' }, value: 'web' }],
-      }], 'opt'));
-    }
     blocks.push(this.actions([
       this.btn('🌐 Webの事例から新しく作る', 'tpl_web', v({}), cands.length ? undefined : 'primary'),
       this.btn('やめる', 'job_cancel', v({})),
@@ -345,6 +337,29 @@ const SlackUI = {
     if (project.templateStore) ctx.unshift(`テンプレート置き場：${esc_(project.templateStore.label)}（${items.length}件）`);
     blocks.push(this.context(ctx.join('　・　')));
     return { text: 'テンプレートを選んでください', blocks };
+  },
+
+  /** 検索の設定（検索するフォルダ・Webの公開事例）。新しいフォルダはここでは指定できない */
+  scopeModal(meta, project, job) {
+    const groups = this.folderGroups_(job.folders || [], project.sources || [], '（全体）');
+    const keys = (job.scope || []).map(s => folderVal_(s));
+    const init = [];
+    groups.forEach(g => g.options.forEach(o => { if (keys.indexOf(o.value) >= 0) init.push(o); }));
+    const blocks = [this.section('検索するフォルダと、Webの公開事例を参考にするかを選びます。')];
+    if (groups.length) {
+      blocks.push(this.input('scope', '検索するフォルダ', Object.assign({ type: 'multi_static_select', placeholder: { type: 'plain_text', text: 'すべて（全体を検索）' }, option_groups: groups },
+        init.length ? { initial_options: init } : {}), { optional: true, hint: '選ばなければ、すべてのソース置き場の全体を検索します。新しいフォルダはここでは指定できません。' }));
+    } else {
+      blocks.push(this.context('ソース置き場が未登録のため、フォルダは選べません。'));
+    }
+    if (job.hiddenFolders) blocks.push(this.context('🔒 アクセス制限のため、選べないフォルダがあります。'));
+    const webOpt = { text: { type: 'mrkdwn', text: '*Webの公開事例も参考にする*' }, description: { type: 'mrkdwn', text: 'テンプレートで作るときも、業界標準や公開事例を調べて反映します' }, value: 'web' };
+    blocks.push(this.input('web', 'Webの公開事例', Object.assign({ type: 'checkboxes', options: [webOpt] }, job.useWebPref ? { initial_options: [webOpt] } : {}), { optional: true }));
+    return {
+      type: 'modal', callback_id: 'scope_save', private_metadata: JSON.stringify(meta),
+      title: { type: 'plain_text', text: '検索の設定' },
+      submit: { type: 'plain_text', text: '決定' }, close: { type: 'plain_text', text: 'キャンセル' }, blocks,
+    };
   },
 
   progress(job, line) {
@@ -415,7 +430,7 @@ const SlackUI = {
   resolved(blocks, line) {
     const all = blocks || [];
     const cut = all.findIndex(b => b.type === 'divider');
-    const kept = cut >= 0 ? all.slice(0, cut) : all.filter(b => b.type !== 'actions' && !(b.type === 'section' && /検索するフォルダ/.test(b.text && b.text.text)));
+    const kept = cut >= 0 ? all.slice(0, cut) : all.filter(b => b.type !== 'actions' && b.block_id !== 'settings' && !(b.type === 'section' && /検索するフォルダ|検索の設定/.test(b.text && b.text.text)));
     kept.push(this.context(line));
     return { text: line.replace(/[*_`<>]/g, '').slice(0, 150), blocks: kept };
   },
@@ -428,6 +443,11 @@ const SlackUI = {
     if (r.failsafe) return `${head}\n⚠️ ${esc_((r.problems || []).join(' / '))}\n→ 読めない行のため、管理者だけが使える状態にしています。表を直してください。`;
     const warn = (r.problems || []).length ? `\n⚠️ ${esc_(r.problems.join(' / '))}` : '';
     return `${head}\n許可：${who}\n使えるチャンネル：${ch}${r.write ? '　・　保存も許可した人だけ' : ''}${warn}`;
+  },
+
+  /** 「受け付けました」などのお知らせだけのモーダル */
+  noticeModal(title, text) {
+    return { type: 'modal', title: { type: 'plain_text', text: String(title).slice(0, 24) }, close: { type: 'plain_text', text: '閉じる' }, blocks: [this.section(text)] };
   },
 
   loadingModal(title) {
@@ -513,7 +533,7 @@ const SlackUI = {
     const groups = this.folderGroups_(folders, project.sources || [], '（いちばん上の階層）');
     const out = project.sources.filter(l => l.id === project.outputSourceId)[0] || project.sources[0];
     let initial = null;
-    groups.forEach(g => g.options.forEach(o => { const f = folders.filter(x => x.k === o.value)[0]; if (!initial && f && f.l === out.id && !f.p) initial = o; }));
+    groups.forEach(g => g.options.forEach(o => { const f = parseFolderVal_(o.value, folders); if (!initial && f && f.l === out.id && !f.p) initial = o; }));
     initial = initial || (groups[0] && groups[0].options[0]);
     const radio = (t, v) => ({ text: { type: 'plain_text', text: t }, value: v });
     const blocks = [

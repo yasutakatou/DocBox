@@ -6,7 +6,7 @@
  */
 
 function doGet() {
-  return text_(`${APP.NAME} は動作しています。SlackアプリのRequest URLにはこのURLを設定してください。`);
+  return text_(`${APP.NAME} は動作しています（版：${APP.VERSION}）。SlackアプリのRequest URLにはこのURLを設定してください。`);
 }
 
 function doPost(e) {
@@ -38,7 +38,7 @@ function verified_(token, teamId) {
 function setup() {
   ['SLACK_BOT_TOKEN', 'SLACK_VERIFICATION_TOKEN'].forEach(k => Props.must(k));
   const auth = Slack.api('auth.test', {});
-  console.log(`Slack: ${auth.team} に ${auth.user} として接続しました`);
+  console.log(`Slack: ${auth.team} に ${auth.user} として接続しました（DocBot 版：${APP.VERSION}）`);
   const hello = LLM.call({ system: '一言で答えてください。', messages: [{ role: 'user', content: '接続確認です。「OK」とだけ返してください。' }], maxTokens: 50 });
   console.log(`Gemini（${LLM.model_()}）: ${hello.text.trim()}`);
 
