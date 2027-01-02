@@ -1,0 +1,43 @@
+# ── macOS が作るファイル ──
+.DS_Store
+**/.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+.fseventsd
+__MACOSX/
+
+# ── Windows が作るファイル ──
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# ── エディタ・IDE ──
+.vscode/
+.idea/
+*.swp
+*~
+
+# ── clasp（GASをローカルで扱うツール）──
+# 認証情報（OAuthトークンが入る）
+.clasprc.json
+# プロジェクト設定（スクリプトIDが入る。公開したくない場合）
+.clasp.json
+
+# ── 環境変数・秘密情報 ──
+.env
+.env.*
+*.pem
+*.key
+*.p12
+credentials*.json
+client_secret*.json
+service-account*.json
+
+# ── 配布用の圧縮ファイル・依存パッケージ・ログ ──
+*.zip
+node_modules/
+npm-debug.log*

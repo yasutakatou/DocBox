@@ -36,7 +36,7 @@ ctx.__llm = req => {
 };
 run('LLM.call = req => __llm(req);');
 
-/** ジョブを作って、資料選びと検索まで進める（Webの事例から作る流れ：検索のあと構成案で止まる） */
+/** ジョブを作って、資料選び・検索・要約まで進める（要約のあと「ドキュメントを生成しますか？」で止まる） */
 const runJob = (request, extra) => {
   const job = JSON.parse(run(`JSON.stringify(Jobs.create(Registry.list()[0], Object.assign({ kind: 'doc', step: 'plan', mode: 'web', useWeb: true, request: ${JSON.stringify(request)}, user: 'U1', selectedBy: 'U1', channel: 'D1', flat: true, statusTs: '1', log: [] }, ${JSON.stringify(extra || {})})))`));
   run(`Queue.enqueue({ p: '${project.id}', j: '${job.id}' })`);
@@ -48,7 +48,7 @@ const EX = 'docs/事例/k8s_single_cluster.md';
 
 step('（比較）指定もGeminiの選択も無いと、キーワード検索だけでは事例を拾えない', () => {
   const j = runJob('シングルクラスターの構築手順を作って');
-  assert.strictEqual(j.step, 'await_template_ok', j.lastError);
+  assert.strictEqual(j.step, 'await_doc', j.lastError);
   assert.ok(!paths(j).includes(EX), paths(j).join(','));
 });
 
@@ -58,6 +58,8 @@ step('A：依頼文のファイル名（日本語の文の中・空白なし）�
   assert.strictEqual(j.context[0].why, '依頼文で指定');
   assert.ok(/flannel/.test(j.context[0].text), '中身を渡す');
   assert.ok(j.log.some(l => /指定 1件/.test(l)));
+  const dg = llmLog.filter(r => /資料係です。依頼に対して/.test(r.system)).slice(-1)[0];
+  assert.ok(/### src › docs\/事例\/k8s_single_cluster\.md（重要：依頼文で指定）\n# 社内の導入事例/.test(dg.messages[0].content), '要約でも「重要」として先頭に渡す');
   // Gemini の執筆プロンプトに事例が入る
   const w = llmLog.filter(r => /今回書く章/.test(r.messages[0].content || '')).slice(-1)[0];
   assert.ok(!w || /k8s_single_cluster/.test(w.messages[0].content));
@@ -106,15 +108,17 @@ step('B：範囲を絞らなくても、文字数の枠を長い資料に取ら�
 step('Gemini の資料選びが失敗しても、検索は続ける', () => {
   pickAnswer = () => { throw new Error('boom'); };
   const j = runJob('シングルクラスターの構築手順を作って');
-  assert.strictEqual(j.step, 'await_template_ok', j.lastError);
+  assert.strictEqual(j.step, 'await_doc', j.lastError);
   assert.ok(j.searchWarnings.some(w => /資料選びに失敗/.test(w)));
   pickAnswer = () => ({ picks: [] });
 });
 
 step('生成物の「参照した資料」に、選んだ理由と読めなかった指定が載る', () => {
   const j = runJob('k8s_single_cluster.md と nothing.md を参考に構築手順');
-  run(`(function(){ const p = Registry.list()[0]; const j = Jobs.load(p, '${j.id}'); j.step = 'outline'; Jobs.save(j); Queue.enqueue({ p: p.id, j: j.id }); })()`);
-  env.runWorker();
+  // 「ドキュメントを生成する」→ テンプレート案 →「追加せずに作成」と同じ進め方
+  const go = stepName => { run(`(function(){ const p = Registry.list()[0]; const j = Jobs.load(p, '${j.id}'); j.step = ${JSON.stringify(stepName)}; Jobs.save(j); Queue.enqueue({ p: p.id, j: j.id }); })()`); env.runWorker(); };
+  go('research_template');
+  go('outline');
   const done = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${j.id}'))`));
   assert.strictEqual(done.step, 'await_approval', done.lastError); // 生成が終わり「ソース置き場に追加してよいか」で止まる
   const md = env.drive.items[done.outputFileId].data.toString('utf8');

@@ -74,15 +74,18 @@ function publishHome_(userId) {
   try { Slack.publishHome(userId, SlackUI.home(Registry.list(), isAdmin_(userId))); } catch (e) { console.warn('views.publish', e.message); }
 }
 
-/** Markdown → Slack mrkdwn（プレビュー用の簡易変換） */
+/** Markdown → Slack mrkdwn（簡易変換）。コードブロック（```）の中はそのまま残す（コマンドや設定を加工しない） */
 function mdToMrkdwn_(md) {
-  return String(md)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/^&gt;\s?/gm, '> ')
-    .replace(/^#{1,6}\s+(.+)$/gm, '*$1*')
-    .replace(/\*\*(.+?)\*\*/g, '*$1*')
-    .replace(/^\s*[-*]\s+/gm, '• ')
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<$2|$1>');
+  const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(md).split(/(```[\s\S]*?```)/).map((part, i) => {
+    if (i % 2 === 1) return esc(part);
+    return esc(part)
+      .replace(/^&gt;\s?/gm, '> ')
+      .replace(/^#{1,6}\s+(.+)$/gm, '*$1*')
+      .replace(/\*\*(.+?)\*\*/g, '*$1*')
+      .replace(/^\s*[-*]\s+/gm, '• ')
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<$2|$1>');
+  }).join('');
 }
 
 function esc_(s) { return String(s === undefined || s === null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }

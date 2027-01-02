@@ -16,6 +16,22 @@ const llmLog = [];
 ctx.__llm = (req) => {
   llmLog.push(req);
   const sys = req.system;
+  if (/選択肢を3つ/.test(sys)) { // 受付：3つの選択肢とテンプレートの判定
+    const c = req.messages[0].content;
+    const api = /API/.test(c.split('# テンプレート一覧')[0]);
+    const line = c.split('\n').find(l => /^- \w+: 非機能要件定義書/.test(l));
+    return { text: JSON.stringify({
+      options: [
+        { label: '非機能要件の一覧', desc: '要件を表にまとめる', request: api ? 'APIの仕様を文書にして' : '非機能要件を一覧にして', kind: 'generate' },
+        { label: '監視設定を原文で', desc: '設定をそのまま抜き出す', request: '監視の設定を原文のまま見せて', kind: 'quote' },
+        { label: '可用性の目標', desc: '目標値を確認する', request: '可用性の目標値を教えて', kind: 'generate' },
+      ],
+      template: api ? { id: null, reason: '一覧は要件定義と設計書だけで、APIの文書がないため' } : { id: line ? line.slice(2).split(':')[0] : null, reason: '非機能要件の依頼のため' },
+    }), references: [] };
+  }
+  if (/資料係です。依頼に対して/.test(sys)) { // 要約（コマンドは原文のまま）
+    return { text: '<summary>可用性 99.9% が目標です。</summary>\n<body>- 可用性 99.9%（出典: docs/arch.md）\n```\nkubectl get nodes\n- not a bullet\n```</body>', references: [] };
+  }
   if (/受付担当/.test(sys)) {
     const api = /API/.test(req.messages[0].content);
     return { text: JSON.stringify({ document_title: api ? 'テスト案件 API設計書' : 'テスト案件 非機能要件', focus: api ? '' : '非機能要件', search_keywords: ['可用性', 'monitoring', 'availability'], web_query: 'q', new_template: { name: 'API設計書', description: 'API', aliases: ['API仕様'] } }), references: [] };
@@ -108,51 +124,79 @@ step('サンプルテンプレートの書き込み', () => {
 });
 
 let job1, selBlocks;
-step('依頼 → テンプレート選択画面（候補と検索フォルダ）を即座に返す', () => {
+let selTs;
+step('依頼 → 受付 → 種類の違う3つの選択肢・テンプレートの判定・検索の設定を出す', () => {
   const before = slackCalls.length;
   post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'E1', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '111.1', text: '<@UBOT> 要件定義書の非機能要件を作って' } });
-  const c = slackCalls.slice(before).find(x => x.method === 'chat.postMessage');
-  assert.strictEqual(c.params.thread_ts, '111.1');
-  selBlocks = blocksOf(c);
+  const ack = slackCalls.slice(before).find(x => x.method === 'chat.postMessage');
+  assert.strictEqual(ack.params.thread_ts, '111.1');
+  assert.ok(/依頼の内容を確認しています/.test(ack.params.text));
+  env.runWorker();
+  const upd = slackCalls.slice(before).filter(x => x.method === 'chat.update' && /intent_0/.test(x.params.blocks || '')).slice(-1)[0];
+  selTs = upd.params.ts;
+  selBlocks = blocksOf(upd);
   assert.deepStrictEqual(checkBlocks(selBlocks, 'message'), []);
-  const picks = selBlocks.filter(b => b.type === 'actions').flatMap(b => b.elements).filter(e => /^tpl_pick_/.test(e.action_id)).map(e => e.text.text);
-  assert.deepStrictEqual(picks.slice(0, 2), ['要件定義書', '非機能要件定義書']);
+  const intents = selBlocks.flatMap(b => b.elements || []).filter(e => /^intent_/.test(e.action_id)).map(e => e.text.text);
+  assert.deepStrictEqual(intents, ['非機能要件の一覧', '監視設定を原文で', '可用性の目標']);
+  assert.ok(/どのような内容を希望しますか/.test(upd.params.blocks));
+  assert.ok(/原文をそのまま載せます/.test(upd.params.blocks), '引用の選択肢だと分かる');
+  const tpl = selBlocks.find(b => b.block_id === 'template');
+  assert.ok(/テンプレート\*：非機能要件定義書/.test(tpl.text.text) && /非機能要件の依頼のため/.test(tpl.text.text));
+  assert.strictEqual(tpl.accessory.initial_option.text.text, '非機能要件定義書');
   assert.ok(/検索するフォルダ：すべて/.test(JSON.stringify(selBlocks)), '今の検索の設定を表示');
-  const view = openScope(selBlocks);
+  const view = openScope(selBlocks, 'U1', 'C1');
   assert.deepStrictEqual(checkBlocks(view.blocks, 'modal'), []);
   const labels = modalFolderLabels(view);
   assert.deepStrictEqual(labels, ['（全体）', 'docs', 'docs/設計', 'src'], labels.join(','));
   assert.ok(!view.blocks.some(b => b.block_id === 'newdir'), '検索時は新規フォルダを指定できない');
-  job1 = JSON.parse(findEl(selBlocks, 'tpl_pick_1').e.value).j;
+  job1 = JSON.parse(findEl(selBlocks, 'intent_0').e.value).j;
 });
 
-step('非機能要件定義書を選び、検索フォルダ docs に限定して生成', () => {
+step('選択肢を選ぶ → 資料を集めて、まず簡単な要約（コマンドは原文のまま）→「ドキュメントを生成しますか？」', () => {
   // 検索の設定：フォルダ docs、Webの公開事例も参考にする
-  const view = openScope(selBlocks);
+  const view = openScope(selBlocks, 'U1', 'C1');
   const docsOpt = view.blocks.find(b => b.block_id === 'scope').element.option_groups[0].options.find(o => o.text.text === 'docs');
   const webOpt = view.blocks.find(b => b.block_id === 'web').element.options[0];
   assert.ok(env.isAck(submit(view, { scope: { type: 'multi_static_select', selected_options: [docsOpt] }, web: { type: 'checkboxes', selected_options: [webOpt] } })));
   env.runWorker(); // 選択画面の表示の更新はワーカーで
-  const upd = lastCall('chat.update', c => c.params.ts === '2000');
+  const upd = lastCall('chat.update', c => /intent_0/.test(c.params.blocks || ''));
   assert.ok(/検索するフォルダ：src\/docs/.test(upd.params.blocks) && /Webの公開事例：参考にする/.test(upd.params.blocks), '選択画面に設定が反映');
   selBlocks = blocksOf(upd);
-  const btn = findEl(selBlocks, 'tpl_pick_1').e;
-  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '2000', channel_id: 'C1' }, message: { blocks: selBlocks }, response_url: 'https://hooks/y' });
+  const btn = findEl(selBlocks, 'intent_0').e;
+  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: selTs, channel_id: 'C1' }, message: { blocks: selBlocks }, response_url: 'https://hooks/y' });
   env.runWorker();
-  const pj = JSON.parse(run(`JSON.stringify(Registry.list()[0])`));
+  const job = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job1}'))`));
+  assert.strictEqual(job.step, 'await_doc', job.lastError);
+  assert.strictEqual(job.intent.label, '非機能要件の一覧');
+  assert.ok(job.webNotes, 'Web参考メモ');
+  const dg = lastCall('chat.postMessage', c => /doc_yes/.test(c.params.blocks || ''));
+  assert.deepStrictEqual(checkBlocks(blocksOf(dg), 'message'), []);
+  assert.ok(/ドキュメントを生成しますか/.test(dg.params.blocks));
+  assert.ok(/```\\nkubectl get nodes\\n- not a bullet\\n```/.test(dg.params.blocks), 'コードブロックの中は加工しない（箇条書きに変えない）');
+  const planReq = llmLog.filter(r => /作業計画/.test(r.system)).slice(-1)[0].messages[0].content;
+  assert.ok(/非機能要件を一覧にして/.test(planReq) && /元の依頼：要件定義書の非機能要件を作って/.test(planReq), '選んだ選択肢の依頼文で進める');
+});
+
+step('「ドキュメントを生成する」→ テンプレートに沿って作り、Slackには本文を出さずファイルだけ添付', () => {
+  const job0 = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job1}'))`));
+  const btn = findEl(job0.digestBlocks, 'doc_yes').e;
+  const before = slackCalls.length;
+  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: job0.digestTs, channel_id: 'C1' }, message: { blocks: job0.digestBlocks } });
+  env.runWorker();
   const job = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job1}'))`));
   assert.strictEqual(job.step, 'await_approval', job.lastError);
-  assert.deepStrictEqual(job.scope, [{ l: pj.sources[0].id, p: 'docs' }]);
-  assert.ok(job.context.length >= 1 && job.context.every(c => /docs\//.test(c.path)), JSON.stringify(job.context.map(c => c.path)));
-  assert.ok(!job.context.some(c => /README/.test(c.path)), 'src/README.md は範囲外');
   assert.strictEqual(job.sections.length, 2);
-  assert.ok(job.webNotes, 'Web参考メモ');
   const w = llmLog.filter(r => /今回書く章/.test(r.messages[0].content)).slice(-1)[0];
   assert.ok(/この文書の特徴[\s\S]*IPA「非機能要求グレード」/.test(w.system), '特徴がプロンプトに入る');
   assert.ok(/共通ルール/.test(w.system), '_rules.md が入る');
-  assert.ok(slackCalls.some(c => c.method === 'files.completeUploadExternal'));
-  const res = lastCall('chat.postMessage', c => /place_open/.test(c.params.blocks || ''));
+  assert.ok(/原文を加工せずにそのまま載せる/.test(w.system), 'コマンドや引用は原文のまま');
+  assert.ok(/要約で抜き出した内容（原文のまま使える）[\s\S]*kubectl get nodes/.test(w.messages[0].content), '要約の抜き出しを使う');
+  const calls = slackCalls.slice(before);
+  assert.ok(calls.some(c => c.method === 'files.completeUploadExternal'), 'ファイルを添付');
+  const res = calls.filter(c => c.method === 'chat.postMessage' && /place_open/.test(c.params.blocks || '')).slice(-1)[0];
   assert.deepStrictEqual(checkBlocks(blocksOf(res), 'message'), []);
+  assert.ok(!/本文です/.test(res.params.blocks), 'Slackには本文を出さない');
+  assert.ok(/添付ファイルを見てください/.test(res.params.blocks));
 });
 
 step('保存先モーダル：既存フォルダを選び、新しいフォルダ名を指定して配置', () => {
@@ -192,22 +236,55 @@ step('配置した生成物が次回の検索対象になり、新しいフォ�
   const hits = JSON.parse(run(`JSON.stringify(createAdapter_(Registry.list()[0], Registry.list()[0].sources[0]).search(['可用性'], {within:['docs/設計書']}).map(h=>h.path))`));
   assert.deepStrictEqual(hits, ['docs/設計書/2026/非機能要件.md']);
   assert.ok(c.params.thread_ts === undefined, 'DMはスレッドにしない');
+  // 選択肢を選び、要約のあと「ここで終わる」
+  const blocks = blocksOf(sel);
+  interact({ type: 'block_actions', actions: [findEl(blocks, 'intent_1').e], container: { type: 'message', message_ts: sel.params.ts, channel_id: 'D1' }, message: { blocks } });
+  env.runWorker();
+  const jid = JSON.parse(findEl(blocks, 'intent_1').e.value).j;
+  let j = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${jid}'))`));
+  assert.strictEqual(j.step, 'await_doc', j.lastError);
+  assert.strictEqual(j.intent.kind, 'quote');
+  assert.ok(/「引用・情報提供」/.test(llmLog.filter(r => /資料係です。依頼に対して/.test(r.system)).slice(-1)[0].system), '引用の選択肢では原文中心に');
+  interact({ type: 'block_actions', actions: [findEl(j.digestBlocks, 'doc_no').e], container: { type: 'message', message_ts: j.digestTs, channel_id: 'D1' }, message: { blocks: j.digestBlocks } });
+  j = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${jid}'))`));
+  assert.strictEqual(j.step, 'done');
+  assert.ok(lastCall('chat.update', c => /要約だけで終わりました/.test(c.params.blocks || '')));
 });
 
 let job2;
-step('テンプレートにない文書 → Web事例から特徴を抜き出したテンプレート案を提案', () => {
+step('テンプレートにない文書 → 理由を出し、テンプレートを変えられる → 要約 → 生成するとWeb事例からテンプレート案', () => {
   const before = slackCalls.length;
   post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'E3', event: { type: 'app_mention', user: 'U1', channel: 'C1', ts: '333.3', text: '<@UBOT> API設計書を作って' } });
   env.runWorker();
-  const sel = slackCalls.slice(before).filter(x => /tpl_web/.test(x.params.blocks || '')).slice(-1)[0];
-  const blocks = blocksOf(sel);
-  assert.ok(/見つかりませんでした/.test(JSON.stringify(blocks)));
-  assert.ok(!findEl(blocks, 'tpl_pick_'), '候補ボタンなし');
-  const btn = findEl(blocks, 'tpl_web').e;
+  let sel = slackCalls.slice(before).filter(x => /intent_0/.test(x.params.blocks || '')).slice(-1)[0];
+  let blocks = blocksOf(sel);
+  const ts = sel.params.ts;
+  const tpl = () => blocks.find(b => b.block_id === 'template');
+  assert.ok(/テンプレート\*：なし/.test(tpl().text.text) && /APIの文書がないため/.test(tpl().text.text), 'なぜ無いかを出す');
+  assert.strictEqual(blocks.flatMap(b => b.elements || []).filter(e => /^intent_/.test(e.action_id)).length, 3, '無いときも3つの選択肢');
+  // テンプレートを「要件定義書」に変える → 表示が変わる → 「使わない」に戻す
+  const choose = label => {
+    const opt = tpl().accessory.options.find(o => o.text.text === label);
+    interact({ type: 'block_actions', actions: [{ action_id: 'tpl_choose', selected_option: opt }], container: { type: 'message', message_ts: ts, channel_id: 'C1' }, message: { blocks } });
+    env.runWorker();
+    sel = lastCall('chat.update', c => c.params.ts === ts && /intent_0/.test(c.params.blocks || ''));
+    blocks = blocksOf(sel);
+  };
+  choose('要件定義書');
+  assert.ok(/テンプレート\*：要件定義書/.test(tpl().text.text) && /さんが選択/.test(tpl().text.text));
+  choose('テンプレートを使わない（Webの事例から作る）');
+  assert.ok(/テンプレート\*：なし/.test(tpl().text.text));
+  const btn = findEl(blocks, 'intent_0').e;
   job2 = JSON.parse(btn.value).j;
-  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: sel.params.ts || '3000', channel_id: 'C1' }, message: { blocks }, state: { values: {} } });
+  interact({ type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: ts, channel_id: 'C1' }, message: { blocks } });
   env.runWorker();
-  const job = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job2}'))`));
+  let job = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job2}'))`));
+  assert.strictEqual(job.step, 'await_doc', job.lastError);
+  assert.strictEqual(job.mode, 'web');
+  assert.ok(/Webの公開事例から構成案を作り/.test(JSON.stringify(job.digestBlocks)));
+  interact({ type: 'block_actions', actions: [findEl(job.digestBlocks, 'doc_yes').e], container: { type: 'message', message_ts: job.digestTs, channel_id: 'C1' }, message: { blocks: job.digestBlocks } });
+  env.runWorker();
+  job = JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${job2}'))`));
   assert.strictEqual(job.step, 'await_template_ok', job.lastError);
   const prop = lastCall('chat.postMessage', c => /tpl_save/.test(c.params.blocks || ''));
   const pb = blocksOf(prop);

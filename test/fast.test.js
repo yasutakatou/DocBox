@@ -58,7 +58,7 @@ step('送信の続きはワーカーが行う（保存先が決まり、配置�
 });
 
 step('モーダルを開くボタンは、ジョブを読む前にモーダルを開く', () => {
-  const j2 = JSON.parse(run(`JSON.stringify(Jobs.create(Registry.list()[0], { kind: 'doc', step: 'await_template', request: 'x', user: 'U1', channel: 'C1', folders: [], tplItems: [] }))`));
+  const j2 = JSON.parse(run(`JSON.stringify(Jobs.create(Registry.list()[0], { kind: 'doc', step: 'await_intent', request: 'x', user: 'U1', channel: 'C1', folders: [], tplItems: [] }))`));
   const calls0 = slackCalls.length;
   const ops0 = ctx.__ops;
   run(`doPost(${JSON.stringify({ parameter: { payload: JSON.stringify({ type: 'block_actions', token: 'dummy-verification-token', team: { id: 'T1' }, user: { id: 'U1' }, trigger_id: 't', container: { type: 'message', message_ts: '5', channel_id: 'C1' }, actions: [{ action_id: 'scope_open', value: JSON.stringify({ p: project.id, j: j2.id }) }] }) } })})`);

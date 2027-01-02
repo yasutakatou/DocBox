@@ -2,7 +2,7 @@
  * 09_Pipeline.gs
  * ドキュメント生成の状態機械。Pipeline.step() が1ステップ進め、「続きがあるか」を返す。
  *
- *  [select：一覧のキャッシュが無いときだけ] → await_template（テンプレートと検索フォルダを選ぶ）
+ *  clarify（3つの選択肢とテンプレートの判定。16_Flow.gs）→ await_intent（選択肢・テンプレート・検索の設定を選ぶ）
  *  → plan → pick（依頼文で指定されたファイル＋Geminiがファイル名の一覧から選んだ資料。15_References.gs）
  *  → retrieve（選んだ資料を先に読み、選んだフォルダをキーワードで検索）
  *     ├ テンプレートあり：[research_notes：Web参考ありのとき] → outline
@@ -13,7 +13,7 @@
 
 const Pipeline = {
   step(project, job) {
-    const fn = this['s_' + job.step] || RefSteps['s_' + job.step] || ZipSteps['s_' + job.step]; // 資料選びは 15_References.gs、ZIPは 13_Zip.gs
+    const fn = this['s_' + job.step] || FlowSteps['s_' + job.step] || RefSteps['s_' + job.step] || ZipSteps['s_' + job.step]; // 受付・要約は 16_Flow.gs、資料選びは 15_References.gs、ZIPは 13_Zip.gs
     if (!fn) return false; // await_* / done / cancelled / failed
     return fn.call(this, project, job);
   },
@@ -25,19 +25,6 @@ const Pipeline = {
       if (job.statusTs) Slack.update(job.channel, job.statusTs, msg);
       else job.statusTs = Slack.post(job.channel, job.threadTs, msg).ts;
     } catch (e) { console.warn('status', e.message); }
-  },
-
-  /* 一覧のキャッシュが無かったときのテンプレート選択画面 */
-  s_select(project, job) {
-    const idx = ProjectIndex.refresh(project);
-    job.candidates = Templates.rank((idx.templates && idx.templates.items) || [], job.request).map(t => t.id);
-    job.tplItems = tplItemsOf_(idx);
-    const vis = Acl.visibleFolders(project, ProjectIndex.folderList(project, idx, 'sources'), job.user, job.channel);
-    job.folders = vis.folders;
-    job.hiddenFolders = vis.hidden;
-    job.step = 'await_template';
-    Slack.update(job.channel, job.statusTs, SlackUI.selection(project, job, idx));
-    return false;
   },
 
   /* ① 依頼の整理（表題・検索語・絞り込み） */
@@ -58,7 +45,7 @@ const Pipeline = {
   "web_query": "Webで公開事例を調べるための検索クエリ",
   "new_template": {"name": "テンプレートにない場合の文書の種類名（例: API設計書）", "description": "用途の説明", "aliases": ["別名"]}
 }`,
-      messages: [{ role: 'user', content: `# テンプレート\n${tplInfo}\n\n# 依頼文\n${job.request}` }],
+      messages: [{ role: 'user', content: `# テンプレート\n${tplInfo}\n\n# 依頼文\n${requestText_(job)}` }],
     });
     plan.document_title = plan.document_title || job.request.slice(0, 40);
     plan.new_template = plan.new_template || {};
@@ -130,9 +117,9 @@ const Pipeline = {
     }
 
     const found = `✅ ソースを検索（範囲：${job.scopeLabel || 'すべて'}）：${job.context.length}件` + (warnings.length ? `　⚠️ 読めなかった置き場 ${warnings.length}件` : '');
-    if (job.mode === 'web') { job.step = 'research_template'; this.status_(job, '🌐 Webの公開事例を調べ、文書の特徴を抜き出しています…', found); }
-    else if (job.useWeb) { job.step = 'research_notes'; this.status_(job, '🌐 Webの公開事例を調べています…', found); }
-    else { job.step = 'outline'; this.status_(job, '📝 構成を準備しています…', found); }
+    // まず要約を出す（ドキュメントにするかは、要約を見てから決めてもらう）
+    if (job.useWeb) { job.step = 'research_notes'; this.status_(job, '🌐 Webの公開事例を調べています…', found); }
+    else { job.step = 'digest'; this.status_(job, '📝 要約を作っています…', found); }
     return true;
   },
 
@@ -222,8 +209,8 @@ aliases: 別名1, 別名2
     });
     job.webNotes = r.text.trim().slice(0, 6000);
     job.webRefs = r.references.slice(0, 15);
-    this.status_(job, '📝 構成を準備しています…', `✅ Webの事例を ${job.webRefs.length}件 参照`);
-    job.step = 'outline';
+    this.status_(job, '📝 要約を作っています…', `✅ Webの事例を ${job.webRefs.length}件 参照`);
+    job.step = 'digest';
     return true;
   },
 
@@ -266,7 +253,8 @@ aliases: 別名1, 別名2
     const sec = job.sections[i];
     this.status_(job, `✍️ ${i + 1}/${job.sections.length} 章目「${sec.title}」を書いています…`);
 
-    const sources = (job.context || []).map(c => `### ${c.path}\n${c.text}`).join('\n\n') || '（関連するソースは見つかりませんでした）';
+    const sources = sourcesForPrompt_(job);
+    const quote = job.intent && job.intent.kind === 'quote';
     const prev = job.written.join('\n\n');
     const r = LLM.call({
       maxTokens: 4000,
@@ -284,11 +272,15 @@ ${job.tpl.checklist || '（なし）'}
 # 厳守事項
 - 記述の根拠は「ソース抜粋」に置く。ソースから読み取れない事項は推測で埋めず「【要確認】」と書き、確認すべき点を添える
 - ソースに基づく記述には（出典: パス）を付ける
+- 「重要」と付いた資料（依頼文で指定・Geminiが選択）は必ず確認し、関係する内容は反映する
+- コマンド、設定値、コード、手順、規程の文言、事例の記述など「情報そのもの」は、原文を加工せずにそのまま載せる（コマンドと設定はコードブロック）。言い換え・要約・補完をしない
+${quote ? '- この依頼は「引用・情報提供」です。原文の引用を中心に構成し、説明は最小限にする\n' : ''}
 - Markdownで、指定された1つの章だけを出力する。「## ${sec.title}」から書き始め、前置きやまとめの挨拶は書かない
 - 表が適する内容はMarkdownの表にする`,
       messages: [{
         role: 'user', content:
-          `# 依頼\n${job.request}\n\n# 文書の表題\n${job.plan.document_title}\n\n` +
+          `# 依頼\n${requestText_(job)}\n\n# 文書の表題\n${job.plan.document_title}\n\n` +
+          (job.digest ? `# 要約で抜き出した内容（原文のまま使える）\n${job.digest.body.slice(0, 6000)}\n\n` : '') +
           `# 全体の章構成\n${job.sections.map(s => '- ' + s.title).join('\n')}\n\n` +
           `# 今回書く章\n## ${sec.title}\n${sec.body}\n\n` +
           (prev ? `# ここまでに書いた章（末尾抜粋・重複を避ける）\n${prev.slice(-4000)}\n\n` : '') +
@@ -340,8 +332,8 @@ ${job.tpl.checklist || '（なし）'}
     }
 
     this.status_(job, '✅ できあがりました。下のメッセージで内容を確認してください。', '✅ 生成完了');
-    Slack.uploadText(job.channel, job.threadTs, job.fileName, job.plan.document_title, markdown, '📎 生成したドキュメントです。');
-    const ui = SlackUI.result(project, job, markdown);
+    Slack.uploadText(job.channel, job.threadTs, job.fileName, job.plan.document_title, markdown, `📎 ${job.plan.document_title}`);
+    const ui = SlackUI.result(project, job);
     job.resultBlocks = ui.blocks;
     job.resultTs = Slack.post(job.channel, job.threadTs, ui).ts;
     job.step = (project.sources || []).length ? 'await_approval' : 'done';

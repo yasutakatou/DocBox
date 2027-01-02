@@ -29,7 +29,7 @@
 
 const APP = {
   NAME: 'DocBot',
-  VERSION: '2027-01-01f',               // どの版のコードが動いているかの目印（WebアプリのURLを開くと表示される）
+  VERSION: '2027-01-02a',               // どの版のコードが動いているかの目印（WebアプリのURLを開くと表示される）
   DEFAULT_MODEL: 'gemini-flash-latest',
   THINKING_TOKEN_ALLOWANCE: 8192,       // 思考トークンの分だけ出力上限を上乗せする
   WORKER_BUDGET_MS: 4.5 * 60 * 1000,   // GASの6分制限に余裕を持たせる

@@ -110,25 +110,13 @@ function startRequest_(req) {
  * @param replaceTs 既存メッセージ（案件の確認など）を選択画面に置き換える場合のts
  */
 function beginJob_(project, req, replaceTs) {
-  const index = ProjectIndex.cached(project);
   const base = {
     kind: 'doc', request: req.text, user: req.user, channel: req.channel,
-    threadTs: req.threadTs || null, flat: !!req.isDm && !req.threadTs, log: [],
+    threadTs: req.threadTs || null, flat: !!req.isDm && !req.threadTs, log: [], step: 'clarify',
   };
-  const show = msg => (replaceTs ? Slack.update(req.channel, replaceTs, msg) : postTo_(req, msg));
-
-  if (index) {
-    const vis = Acl.visibleFolders(project, ProjectIndex.folderList(project, index, 'sources'), req.user, req.channel);
-    const job = Jobs.create(project, Object.assign(base, {
-      step: 'await_template',
-      candidates: Templates.rank((index.templates && index.templates.items) || [], req.text).map(t => t.id),
-      tplItems: tplItemsOf_(index), folders: vis.folders, hiddenFolders: vis.hidden,
-    }));
-    show(SlackUI.selection(project, job, index));
-    return job;
-  }
-  const ack = show({ text: '⏳ テンプレート置き場とフォルダを確認しています…' });
-  const job = Jobs.create(project, Object.assign(base, { step: 'select', statusTs: replaceTs || ack.ts }));
+  const msg = SlackUI.progress(base, '⏳ 依頼の内容を確認しています…（選択肢を出します）');
+  const posted = replaceTs ? (Slack.update(req.channel, replaceTs, msg), { ts: replaceTs }) : postTo_(req, msg);
+  const job = Jobs.create(project, Object.assign(base, { statusTs: posted.ts }));
   Queue.enqueue({ p: project.id, j: job.id });
   return job;
 }
@@ -187,12 +175,12 @@ function refreshMenus_(userId, responseUrl) {
 function onBlockAction_(payload) {
   const action = (payload.actions || [])[0];
   if (!action) return;
-  const id = action.action_id.replace(/_\d+$/, ''); // 同じブロック内のボタンは tpl_pick_0, tpl_pick_1 … と番号付き
+  const id = action.action_id.replace(/_\d+$/, ''); // 同じブロック内のボタンは intent_0, intent_1 … と番号付き
   const user = payload.user.id;
   let v = {};
   try { v = JSON.parse(action.value || (action.selected_option && action.selected_option.value) || '{}'); } catch (e) { /* noop */ }
 
-  if (id === 'opt_web' || id === 'scope' || id === 'acl_sheet') return; // 選択状態はボタンを押したときにまとめて読む／表を開くリンク
+  if (id === 'scope' || id === 'acl_sheet') return; // 選択状態はボタンを押したときにまとめて読む／表を開くリンク
   if (id === 'menu_open') {
     return Slack.respond(payload.response_url, Object.assign({ response_type: 'ephemeral', replace_original: false }, SlackUI.menuMessage(Registry.list(), isAdmin_(user))));
   }
@@ -317,18 +305,20 @@ function onJobAction_(payload, project, job, id, v) {
   const meta = { p: project.id, j: job.id, ts: msgTs, ch: job.channel };
 
   switch (id) {
-    case 'tpl_pick': case 'tpl_menu': case 'tpl_web': {
-      if (job.step !== 'await_template') return already();
-      // 検索の設定は「⚙️ 変更する」のモーダルで決めたもの（job.scope / job.useWebPref）
-      job.mode = id === 'tpl_web' ? 'web' : 'template';
-      job.templateId = job.mode === 'template' ? v.t : null;
-      if (job.mode === 'template') {
-        const idx = ProjectIndex.cached(project);
-        const t = ((idx && idx.templates && idx.templates.items) || job.tplItems || []).filter(x => x.id === v.t)[0];
-        job.templateName = t ? t.name : '';
-      }
-      applyScopeSettings_(project, job); // 「検索の設定」で決めた内容（画面の更新が済む前に押されても反映する）
-      job.useWeb = job.mode === 'web' || !!job.useWebPref;
+    case 'tpl_choose': { // テンプレートを変える（キャッシュに置き、画面の更新はワーカーで）
+      if (job.step !== 'await_intent') return already();
+      CacheService.getScriptCache().put('tplchoice_' + job.id, JSON.stringify({ t: v.t || '', by: user }), 21600);
+      Queue.enqueue({ act: 'sel_ui', p: project.id, j: job.id, u: user, ts: msgTs, ch: job.channel });
+      return;
+    }
+    case 'intent': { // 「どのような内容を希望しますか？」の選択肢
+      if (job.step !== 'await_intent') return already();
+      const opt = (job.options || [])[Number(v.n)];
+      if (!opt) return already();
+      applySelectionSettings_(project, job); // テンプレート・検索の設定（画面の更新が済む前に押されても反映する）
+      job.intent = opt;
+      job.mode = job.templateId ? 'template' : 'web';
+      job.useWeb = !!job.useWebPref;
       job.scope = job.scope || [];
       // 選んだフォルダを、押した人がこのチャンネルで検索してよいか
       const rules = Acl.rules(project.id);
@@ -342,18 +332,32 @@ function onJobAction_(payload, project, job, id, v) {
       job.statusTs = msgTs;
       if (!job.threadTs && !job.flat) job.threadTs = msgTs;
       job.step = 'plan';
-      job.log = [`✅ ${job.mode === 'web' ? 'Webの事例から作成' : `テンプレート「${job.templateName}」`}を選択（<@${user}>）　検索範囲：${job.scopeLabel}`];
+      job.log = [`✅ 「${opt.label}」を選択（<@${user}>）　テンプレート：${job.templateName || 'なし'}　検索範囲：${job.scopeLabel}`];
       Jobs.save(job);
-      Slack.update(job.channel, msgTs, SlackUI.progress(job, '⏳ 準備しています…（1分ほどで始まります）'));
+      Slack.update(job.channel, msgTs, SlackUI.progress(job, '⏳ 資料を集めています…（1分ほどで始まります）'));
       Queue.enqueue({ p: project.id, j: job.id });
       return;
     }
+    case 'doc_yes': // 要約のあと「ドキュメントを生成する」
+      if (job.step !== 'await_doc') return already();
+      job.step = job.mode === 'web' ? 'research_template' : 'outline';
+      job.docBy = user;
+      Jobs.save(job);
+      Slack.update(job.channel, msgTs, SlackUI.resolved(blocks, `⏳ <@${user}> さんの指示で、ドキュメントを作ります…${job.mode === 'web' ? '（先にWebの公開事例から構成案を作ります）' : ''}`));
+      Queue.enqueue({ p: project.id, j: job.id });
+      return;
+    case 'doc_no':
+      if (job.step !== 'await_doc') return already();
+      job.step = 'done';
+      job.outcome = 'summary_only';
+      Jobs.save(job);
+      return Slack.update(job.channel, msgTs, SlackUI.resolved(blocks, `要約だけで終わりました（<@${user}>）。`));
     case 'scope_open':
-      if (job.step !== 'await_template') return already();
+      if (job.step !== 'await_intent') return already();
       applyScopeSettings_(project, job);
       return showModal_(payload, SlackUI.scopeModal(meta, project, job));
     case 'job_cancel':
-      if (['await_template', 'await_template_ok', 'await_zip'].indexOf(job.step) < 0) return already();
+      if (['await_intent', 'await_doc', 'await_template_ok', 'await_zip'].indexOf(job.step) < 0) return already();
       if (job.kind === 'zip') zipCleanup_(job);
       job.step = 'cancelled';
       Jobs.save(job);
@@ -546,9 +550,9 @@ function onScopeSubmit_(meta, vals, errors, fail, user) {
     }
   }
   CacheService.getScriptCache().put('scope_' + meta.j, JSON.stringify({ raw, web, by: user }), 21600);
-  Queue.enqueue({ act: 'scope_ui', p: meta.p, j: meta.j, u: user, ts: meta.ts, ch: meta.ch });
+  Queue.enqueue({ act: 'sel_ui', p: meta.p, j: meta.j, u: user, ts: meta.ts, ch: meta.ch });
   const label = project ? scopeLabel_(project, scope) : 'すべて';
-  return ack_('検索の設定を決めました', `検索するフォルダ：${label}\nWebの公開事例：${web ? '参考にする' : '参考にしない'}\n\n選択画面の表示は少しあとで更新されます。すぐにテンプレートのボタンを押しても、この設定で作ります。`);
+  return ack_('検索の設定を決めました', `検索するフォルダ：${label}\nWebの公開事例：${web ? '参考にする' : '参考にしない'}\n\n選択画面の表示は少しあとで更新されます。すぐに選択肢のボタンを押しても、この設定で進めます。`);
 }
 
 /** 検索の設定（キャッシュ）をジョブに取り込む */
@@ -575,11 +579,11 @@ function runAction_(item) {
   const job = Jobs.load(project, item.j);
   if (!job) { tellUser('この依頼の情報が見つかりません。もう一度依頼してください。'); return null; }
   switch (item.act) {
-    case 'scope_ui':
-      if (job.step !== 'await_template') return null;
-      applyScopeSettings_(project, job);
+    case 'sel_ui': // 選択画面（テンプレート・検索の設定）の表示の更新
+      if (job.step !== 'await_intent') return null;
+      applySelectionSettings_(project, job);
       Jobs.save(job);
-      try { Slack.update(job.channel, item.ts, SlackUI.selection(project, job, null)); } catch (e) { console.warn(e); }
+      try { Slack.update(job.channel, item.ts, SlackUI.intentSelection(project, job)); } catch (e) { console.warn(e); }
       return null;
     case 'save_place': case 'save_template': return actSave_(project, job, item, tellUser);
     case 'save_zip': return actZip_(project, job, item, tellUser);

@@ -17,6 +17,8 @@ ctx.__slackHook = (method, params) => {
   if (method === 'usergroups.users.list') return { ok: true, users: params.usergroup === 'S1' ? ['U2'] : [] };
 };
 ctx.__llm = req => {
+  if (/選択肢を3つ/.test(req.system)) return { text: JSON.stringify({ options: [{ label: '設計のまとめ', desc: 'まとめる', request: '設計をまとめて', kind: 'generate' }, { label: '原文', desc: '引用', request: '原文を見せて', kind: 'quote' }, { label: '一覧', desc: '一覧', request: '一覧にして', kind: 'generate' }], template: { id: null, reason: 'テンプレートがないため' } }), references: [] };
+  if (/資料係です。依頼に対して/.test(req.system)) return { text: '<summary>要約</summary><body>- 要約</body>', references: [] };
   if (/受付担当/.test(req.system)) return { text: '{"document_title":"設計まとめ","focus":"","search_keywords":["可用性"],"web_query":"q","new_template":{"name":"設計まとめ"}}', references: [] };
   if (/文書の特徴」を抜き出して/.test(req.system)) return { text: '<template>\n---\nname: 設計まとめ\n---\n# 設計まとめ\n## 文書の特徴\n- x\n## 章構成\n### 1. 概要\nx\n## チェックリスト\n- y\n</template>', references: [] };
   return { text: '## 1. 概要\n本文', references: [] };
@@ -39,8 +41,9 @@ let ev = 0;
 const ask = (user, channel, text) => {
   const before = slackCalls.length;
   post({ type: 'event_callback', token: 'dummy-verification-token', team_id: 'T1', event_id: 'A' + (++ev), event: { type: channel[0] === 'D' ? 'message' : 'app_mention', channel_type: channel[0] === 'D' ? 'im' : 'channel', user, channel, ts: ev + '.0', text } });
-  const c = slackCalls.slice(before).find(x => x.method === 'chat.postMessage' && /tpl_web/.test(x.params.blocks || ''));
-  return { call: c, blocks: JSON.parse(c.params.blocks), ts: String(c.params.ts || ev + '00'), user, channel };
+  env.runWorker(); // 受付（3つの選択肢）はワーカーで
+  const c = slackCalls.slice(before).filter(x => x.method === 'chat.update' && /intent_0/.test(x.params.blocks || '')).slice(-1)[0];
+  return { call: c, blocks: JSON.parse(c.params.blocks), ts: c.params.ts, user, channel };
 };
 const findEl = (blocks, id) => blocks.flatMap(b => (b.elements || []).concat(b.accessory ? [b.accessory] : [])).find(e => e.action_id === id);
 /** 「⚙️ 変更する」→ 検索の設定モーダル */
@@ -59,7 +62,7 @@ const setScope = (user, sel, labels) => {
 const loadJob = id => JSON.parse(run(`JSON.stringify(Jobs.load(Registry.list()[0], '${id}'))`));
 const clickWeb = (user, sel, channel, labels) => {
   if (labels.length) assert.strictEqual(JSON.parse(setScope(sel.user, sel, labels)).response_action, 'update', '依頼者が検索の設定を決める');
-  const btn = findEl(sel.blocks, 'tpl_web');
+  const btn = findEl(sel.blocks, 'intent_0');
   const before = slackCalls.length;
   interact(user, { type: 'block_actions', actions: [btn], container: { type: 'message', message_ts: '900', channel_id: channel }, message: { blocks: sel.blocks }, response_url: 'https://hooks/r' });
   return { jobId: JSON.parse(btn.value).j, calls: slackCalls.slice(before) };
@@ -119,7 +122,7 @@ step('「全体」で検索しても、許可されていない人の検索結�
   const { jobId } = clickWeb('U1', sel, 'C1', []);
   env.runWorker();
   const j = loadJob(jobId);
-  assert.strictEqual(j.step, 'await_template_ok', j.lastError);
+  assert.strictEqual(j.step, 'await_doc', j.lastError);
   assert.ok(j.context.length >= 1 && !j.context.some(c => /設計/.test(c.path)), j.context.map(c => c.path).join(','));
   assert.deepStrictEqual(j.usedRules, []);
 });
@@ -134,7 +137,7 @@ step('他人の画面で制限付きフォルダを選んでも、許可のな�
   const r = clickWeb('U1', sel, 'C7', ['🔒 docs/設計']);
   const msg = r.calls.find(c => c.method === 'response_url');
   assert.ok(msg && /検索できません：権限がありません/.test(msg.params.text), JSON.stringify(r.calls.map(c => c.method)));
-  assert.strictEqual(loadJob(r.jobId).step, 'await_template', '先に進まない');
+  assert.strictEqual(loadJob(r.jobId).step, 'await_intent', '先に進まない');
   assert.ok(ctx.__auditRows.some(x => x[3] === '制限付きフォルダの検索' && x[5] === '拒否' && x[1] === 'U1'));
   // 許可された本人が押せば進む
   const ok = clickWeb('U2', sel, 'C7', []);
@@ -148,8 +151,14 @@ step('他人の画面で制限付きフォルダを選んでも、許可のな�
 
 step('制限付きフォルダの内容を使った文書は、同じ制限のフォルダの中にしか保存できない', () => {
   const j0 = allowedJob;
-  const okBtn = j0.proposalBlocks.flatMap(b => b.elements || []).find(e => e.action_id === 'tpl_ok');
-  interact('U2', { type: 'block_actions', actions: [okBtn], container: { type: 'message', message_ts: j0.proposalTs, channel_id: 'C7' }, message: { blocks: j0.proposalBlocks } });
+  // 要約 →「ドキュメントを生成する」→ テンプレート案 →「追加せずに作成」
+  const yes = j0.digestBlocks.flatMap(b => b.elements || []).find(e => e.action_id === 'doc_yes');
+  interact('U2', { type: 'block_actions', actions: [yes], container: { type: 'message', message_ts: j0.digestTs, channel_id: 'C7' }, message: { blocks: j0.digestBlocks } });
+  env.runWorker();
+  const j1 = loadJob(j0.id);
+  assert.strictEqual(j1.step, 'await_template_ok', j1.lastError);
+  const okBtn = j1.proposalBlocks.flatMap(b => b.elements || []).find(e => e.action_id === 'tpl_ok');
+  interact('U2', { type: 'block_actions', actions: [okBtn], container: { type: 'message', message_ts: j1.proposalTs, channel_id: 'C7' }, message: { blocks: j1.proposalBlocks } });
   env.runWorker();
   const j = loadJob(j0.id);
   assert.strictEqual(j.step, 'await_approval', j.lastError);

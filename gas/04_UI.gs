@@ -73,10 +73,11 @@ const SlackUI = {
   help(admin) {
     const t = '*DocBot の使い方*\n' +
       '1. チャンネルで `@DocBot 要件定義書の非機能要件を作って` のように依頼します（DMや `/docbot 依頼文` でも可）\n' +
-      '2. テンプレートを選ぶ画面が出ます。必要なら「検索するフォルダ」も選びます（未選択なら全体を検索）\n' +
-      '3. ソース置き場（GitHub・Google Drive）を検索し、テンプレートに沿って文書を作ります\n' +
-      '4. できた文書をソース置き場に追加してよいか確認します。保存先のフォルダは選ぶか、新しいフォルダ名を指定できます。追加すると次回から検索対象になります\n\n' +
-      'テンプレートにない文書を頼むと、Webの公開事例から文書の特徴を抜き出したテンプレート（Markdown）を作り、追加してよいか確認します。\n' +
+      '2. 「どのような内容を希望しますか？」と3つの選択肢が出ます。使うテンプレートとその理由、検索の設定もここで確認・変更できます\n' +
+      '3. 選ぶと資料を集めて、まず簡単な要約を出します（コマンドや手順などは原文のまま）\n' +
+      '4. 「ドキュメントを生成しますか？」で生成すると、テンプレートに沿って作り、ファイルで添付します\n' +
+      '5. できた文書をソース置き場に追加してよいか確認します。保存先のフォルダは選ぶか、新しいフォルダ名を指定できます。追加すると次回から検索対象になります\n\n' +
+      '合うテンプレートが無いときは、Webの公開事例から文書の特徴を抜き出したテンプレート（Markdown）を作り、追加してよいか確認します。\n' +
       '*ZIPの振り分け*：ZIPを添付して `@DocBot` とメンション（またはDMで送信）すると、Geminiが種別を判定し、フォルダ構成に沿って配置する案を出します。\n' +
       '*アクセス制限*：🔒の付いたフォルダは、許可された人が、BotとのDMか指定されたチャンネルで依頼したときだけ検索されます。\n' +
       '`メニュー` と送るか、アプリの「ホーム」タブで、案件・ソース置き場・テンプレート置き場を登録・削除できます。';
@@ -291,52 +292,65 @@ const SlackUI = {
 
   requestQuote_(text) { return '>' + esc_(String(text).replace(/\s+/g, ' ').slice(0, 300)); },
 
-  /** テンプレート選択画面（検索するフォルダも選べる） */
-  selection(project, job, index) {
-    const items = (index && index.templates && index.templates.items) || job.tplItems || [];
-    const byId = {};
-    items.forEach(t => { byId[t.id] = t; });
-    const cands = (job.candidates || []).map(id => byId[id]).filter(Boolean).slice(0, 3);
+  /**
+   * 依頼を受けたときの選択画面
+   *  - 「どのような内容を希望しますか？」：種類の違う3つの選択肢（ボタン）
+   *  - テンプレート：判定の結果と理由（合うものが無ければ、なぜ無いか）。右のメニューで変えられる
+   *  - 検索の設定：「⚙️ 変更する」のモーダルで変える
+   */
+  intentSelection(project, job) {
     const v = o => Object.assign({ p: project.id, j: job.id }, o);
+    const items = job.tplItems || [];
     const blocks = [this.section(`*${esc_(project.name)}* のドキュメントを作ります（<@${job.user}> さんの依頼）\n${this.requestQuote_(job.request)}`)];
 
-    if (!project.templateStore) {
-      blocks.push(this.section('テンプレート置き場が未設定です。Webの公開事例から作るか、先にテンプレート置き場を設定してください。',
-        isAdmin_(job.user) ? this.btn('📄 テンプレート置き場を設定', 'tpl_set', { p: project.id }) : null));
-    } else if (cands.length) {
-      blocks.push(this.section('*テンプレートを選んでください*（おすすめ順）'));
-      blocks.push(this.actions(cands.map((t, i) => this.btn(t.name, 'tpl_pick_' + i, v({ t: t.id }), i === 0 ? 'primary' : undefined))));
-    } else if (items.length) {
-      blocks.push(this.section('⚠️ *依頼に合うテンプレートが見つかりませんでした。*\nWebの公開事例から文書の特徴を抜き出してテンプレートを作り、追加してよいか確認します。一覧から選ぶこともできます。'));
-    } else {
-      blocks.push(this.section('⚠️ *テンプレート置き場にテンプレートがありません。*\nWebの公開事例から文書の特徴を抜き出してテンプレートを作り、追加してよいか確認します。'));
-    }
+    blocks.push(this.section('*どのような内容を希望しますか？*'));
+    blocks.push(this.actions((job.options || []).map((o, i) => this.btn(o.label, 'intent_' + i, v({ n: i }), i === 0 ? 'primary' : undefined))));
+    const descs = (job.options || []).filter(o => o.desc).map(o => `*${esc_(o.label)}*：${esc_(o.desc)}${o.kind === 'quote' ? '（原文をそのまま載せます）' : ''}`);
+    if (descs.length) blocks.push(this.context(descs.join('\n')));
 
-    if (items.length > cands.length) {
-      blocks.push(this.actions([{
-        type: 'static_select', action_id: 'tpl_menu',
-        placeholder: { type: 'plain_text', text: cands.length ? 'ほかのテンプレートから選ぶ' : 'テンプレート一覧から選ぶ' },
-        options: items.slice(0, APP.MAX_SELECT_OPTIONS).map(t => this.option(t.label || t.name, v({ t: t.id }))),
-      }]));
+    // テンプレート（メッセージの中では単一選択だけを使う）
+    const tplText = job.templateId
+      ? `*テンプレート*：${esc_(job.templateName)}\n_${esc_(job.templateReason || '')}_`
+      : `*テンプレート*：なし（ドキュメントにするときは、Webの公開事例から構成を作ります）\n⚠️ ${esc_(job.templateReason || '依頼に合うテンプレートが一覧にないため')}`;
+    let menu = null;
+    if (items.length) {
+      const opts = [this.option('テンプレートを使わない（Webの事例から作る）', v({ t: '' }))].concat(items.slice(0, APP.MAX_SELECT_OPTIONS - 1).map(t => this.option(t.label || t.name, v({ t: t.id }))));
+      const cur = opts.filter(o => JSON.parse(o.value).t === (job.templateId || ''))[0];
+      menu = Object.assign({ type: 'static_select', action_id: 'tpl_choose', placeholder: { type: 'plain_text', text: 'テンプレートを変える' }, options: opts }, cur ? { initial_option: cur } : {});
+    } else if (!project.templateStore && isAdmin_(job.user)) {
+      menu = this.btn('📄 テンプレート置き場を設定', 'tpl_set', { p: project.id });
     }
+    const tplBlock = this.section(tplText, menu);
+    tplBlock.block_id = 'template';
+    blocks.push(tplBlock);
 
-    // 検索の設定（フォルダ・Web参考）はボタンから開くモーダルで選ぶ。
-    // メッセージの中では複数選択やチェックボックスを使わない（Slackが受け付けない場合があるため）
-    const settings = this.section(`*検索の設定*\n検索するフォルダ：${esc_(job.scopeLabel || 'すべて')}` +
-      (items.length ? `\nWebの公開事例：${job.useWebPref ? '参考にする' : '参考にしない'}` : ''), this.btn('⚙️ 変更する', 'scope_open', v({})));
+    // 検索の設定（フォルダ・Web参考）はボタンから開くモーダルで選ぶ
+    const settings = this.section(`*検索の設定*\n検索するフォルダ：${esc_(job.scopeLabel || 'すべて')}\nWebの公開事例：${job.useWebPref ? '参考にする' : '参考にしない'}`, this.btn('⚙️ 変更する', 'scope_open', v({})));
     settings.block_id = 'settings';
     blocks.push(settings);
     if (!(project.sources || []).length) blocks.push(this.context('ソース置き場が未登録のため、Webの事例とテンプレートだけで作成します。'));
     if (job.hiddenFolders) blocks.push(this.context('🔒 アクセス制限のため、選べないフォルダがあります。検索するにはBotとのDMか、許可されたチャンネルで依頼してください。'));
+    blocks.push(this.actions([this.btn('やめる', 'job_cancel', v({}))]));
+    blocks.push(this.context(`まず資料から簡単な要約を出し、ドキュメントにするかを確認します。${project.templateStore ? `　テンプレート置き場：${esc_(project.templateStore.label)}（${items.length}件）` : ''}`));
+    return { text: 'どのような内容を希望しますか？', blocks };
+  },
 
-    blocks.push(this.actions([
-      this.btn('🌐 Webの事例から新しく作る', 'tpl_web', v({}), cands.length ? undefined : 'primary'),
-      this.btn('やめる', 'job_cancel', v({})),
-    ]));
-    const ctx = [`ソース置き場 ${(project.sources || []).length}件`];
-    if (project.templateStore) ctx.unshift(`テンプレート置き場：${esc_(project.templateStore.label)}（${items.length}件）`);
-    blocks.push(this.context(ctx.join('　・　')));
-    return { text: 'テンプレートを選んでください', blocks };
+  /** 要約：短ければ本文をそのまま、長ければ要約だけ（本文は添付ファイル） */
+  digest(project, job, inline) {
+    const v = o => Object.assign({ p: project.id, j: job.id }, o);
+    const picked = (job.context || []).filter(c => c.why);
+    const body = inline ? mdToMrkdwn_(job.digest.body) : mdToMrkdwn_(job.digest.summary) + '\n_全文は添付ファイルにあります。_';
+    const blocks = [
+      this.section(`<@${job.user}> *${esc_(job.intent ? job.intent.label : '要約')}*　${esc_(job.plan.document_title)}`),
+      this.section(body.slice(0, 2900)),
+      this.context(`参照した資料 ${(job.context || []).length}件${picked.length ? `（うち ${picked.map(c => c.why).filter((w, i, a) => a.indexOf(w) === i).map(w => `${w} ${picked.filter(c => c.why === w).length}件`).join('・')}）` : ''}` +
+        ((job.refMisses || []).length ? `　⚠️ 見つからない指定：${esc_(job.refMisses.slice(0, 3).join('、'))}` : '') +
+        ((job.refBlocked || []).length ? `　🔒 読めない指定 ${job.refBlocked.length}件` : '')),
+      { type: 'divider' },
+      this.section(`*ドキュメントを生成しますか？*\n${job.templateId ? `テンプレート「${esc_(job.templateName)}」に沿って作り、ファイルで添付します。` : 'テンプレートが無いため、Webの公開事例から構成案を作り、確認してから作ります。'}`),
+      this.actions([this.btn('📄 ドキュメントを生成する', 'doc_yes', v({}), 'primary'), this.btn('ここで終わる', 'doc_no', v({}))]),
+    ];
+    return { text: '要約：' + job.plan.document_title, blocks };
   },
 
   /** 検索の設定（検索するフォルダ・Webの公開事例）。新しいフォルダはここでは指定できない */
@@ -398,9 +412,8 @@ const SlackUI = {
     return { text: `「${job.newTemplate.name}」のテンプレート案`, blocks };
   },
 
-  /** 生成結果：ソース置き場に追加してよいか */
-  result(project, job, markdown) {
-    const preview = mdToMrkdwn_(markdown).slice(0, 2600);
+  /** 生成結果：本文は添付ファイルだけ（Slackには出さない）。ソース置き場に追加してよいか */
+  result(project, job) {
     const ctx = [
       job.mode === 'web' ? 'Webの事例から作成' : `テンプレート：${esc_(job.templateName)}`,
       `参照した資料 ${(job.context || []).length}件`,
@@ -409,9 +422,8 @@ const SlackUI = {
     if (job.webRefs && job.webRefs.length) ctx.push(`Web参考 ${job.webRefs.length}件`);
     const v = o => Object.assign({ p: project.id, j: job.id }, o);
     const blocks = [
-      { type: 'header', text: { type: 'plain_text', text: ('📄 ' + job.plan.document_title).slice(0, 150), emoji: true } },
-      this.context(`<@${job.user}>　` + ctx.join('　・　')),
-      this.section(preview + (markdown.length > 2600 ? '\n…（全文は添付ファイル）' : '')),
+      this.section(`<@${job.user}> 📄 *${esc_(job.plan.document_title)}* を作りました。内容は添付ファイルを見てください。`),
+      this.context(ctx.join('　・　')),
       { type: 'divider' },
     ];
     if (!(project.sources || []).length) {
@@ -430,7 +442,7 @@ const SlackUI = {
   resolved(blocks, line) {
     const all = blocks || [];
     const cut = all.findIndex(b => b.type === 'divider');
-    const kept = cut >= 0 ? all.slice(0, cut) : all.filter(b => b.type !== 'actions' && b.block_id !== 'settings' && !(b.type === 'section' && /検索するフォルダ|検索の設定/.test(b.text && b.text.text)));
+    const kept = cut >= 0 ? all.slice(0, cut) : all.filter(b => b.type !== 'actions' && b.block_id !== 'settings' && b.block_id !== 'template' && !(b.type === 'section' && /検索するフォルダ|検索の設定|どのような内容を希望/.test(b.text && b.text.text)));
     kept.push(this.context(line));
     return { text: line.replace(/[*_`<>]/g, '').slice(0, 150), blocks: kept };
   },
